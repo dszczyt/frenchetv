@@ -1,6 +1,7 @@
 use crate::screens::player::PlayerAction;
 use crate::screens::setup::{AuthMethod, SetupAction};
 use crate::screens::{PlayerScreen, SetupScreen};
+use crate::text_prompt;
 use android_activity::AndroidApp;
 use frenchetv_core::last_channel;
 use frenchetv_core::session as session_store;
@@ -590,20 +591,38 @@ impl eframe::App for App {
         match &mut self.screen {
             Screen::Setup(setup) => {
                 let remember = setup.remember_requested();
-                if let SetupAction::StartAuth {
-                    operator,
-                    username,
-                    password,
-                    method,
-                } = setup.show(ctx)
-                {
-                    self.pending_credentials = if remember {
-                        Some((username.clone(), password.clone()))
-                    } else {
-                        crate::credentials::clear(&self.android_app);
-                        None
-                    };
-                    self.start_auth(operator, username, password, method);
+                match setup.show(ctx) {
+                    SetupAction::StartAuth {
+                        operator,
+                        username,
+                        password,
+                        method,
+                    } => {
+                        self.pending_credentials = if remember {
+                            Some((username.clone(), password.clone()))
+                        } else {
+                            crate::credentials::clear(&self.android_app);
+                            None
+                        };
+                        self.start_auth(operator, username, password, method);
+                    }
+                    SetupAction::EditText {
+                        title,
+                        value,
+                        secret,
+                    } => {
+                        if !text_prompt::open(&self.android_app, title, &value, secret) {
+                            setup.finish_edit(None);
+                        }
+                    }
+                    SetupAction::None if setup.is_editing() => {
+                        match text_prompt::poll(&self.android_app) {
+                            text_prompt::Poll::Open => {}
+                            text_prompt::Poll::Closed(text) => setup.finish_edit(Some(text)),
+                            text_prompt::Poll::Failed => setup.finish_edit(None),
+                        }
+                    }
+                    SetupAction::None => {}
                 }
             }
             Screen::PushWait(pw) => {
