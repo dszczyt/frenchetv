@@ -726,7 +726,20 @@ pub struct LibMpvPlayer {
     /// `render_frame gap` warnings against `segment repeat`/duplicate-fetch
     /// timestamps in the same `debug.log`.
     last_render_at: Option<std::time::Instant>,
+    /// The last stream handed to mpv was DASH — see `DASH_STOP_GRACE_SECS`.
+    dash: bool,
 }
+
+/// How long a stopped DASH demuxer gets to finish its current read before mpv
+/// interrupts it. mpv's default is 0.1 s.
+///
+/// ffmpeg's `dash_read_packet` (9.1) answers an interrupt that arrives between
+/// two reads with success and an empty packet, and `av_read_frame` then loops on
+/// it forever. mpv waits for that thread, so the next channel never loads, and
+/// destroying the player freezes the UI. Letting the read end avoids the
+/// interrupt. It ends at once when the stream came through the DRM proxy: the
+/// caller drops the proxy first, which closes its connections.
+const DASH_STOP_GRACE_SECS: f64 = 5.0;
 
 impl LibMpvPlayer {
     /// Creates the player and probes the best render backend.
@@ -806,6 +819,7 @@ impl LibMpvPlayer {
             has_cdm_support,
             last_time_pos: f64::NAN,
             last_render_at: None,
+            dash: false,
         }
     }
 
@@ -817,7 +831,13 @@ impl LibMpvPlayer {
         extra_headers: &[(String, String)],
     ) {
         // Stop any current playback first.
-        let _ = self.mpv.command("stop", &[]);
+        self.stop();
+        self.dash = url.contains(".mpd");
+        // Operators' DASH subtitles are TTML, which mpv cannot decode. On a live
+        // channel without a video track, selecting them anyway makes mpv seek
+        // back to where they start, and ffmpeg never returned from that seek.
+        let sid = if self.dash { "no" } else { "auto" };
+        let _ = self.mpv.set_property("sid", sid);
 
         // Clear header list, then rebuild.
         let _ = self
@@ -925,6 +945,8 @@ impl LibMpvPlayer {
 
     /// Stop playback.
     pub fn stop(&mut self) {
+        let grace = if self.dash { DASH_STOP_GRACE_SECS } else { 0.1 };
+        let _ = self.mpv.set_property("demuxer-termination-timeout", grace);
         let _ = self.mpv.command("stop", &[]);
     }
 
