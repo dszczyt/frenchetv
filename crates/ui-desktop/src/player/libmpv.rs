@@ -702,6 +702,15 @@ impl ActiveRenderer {
             Self::Software(r) => r.poll_frame(ctx, width, height),
         }
     }
+
+    /// Forget the last picture, so that it cannot outlive its stream.
+    fn clear(&mut self) {
+        match self {
+            #[cfg(target_os = "linux")]
+            Self::Gl(r) => r.texture = None,
+            Self::Software(r) => r.texture = None,
+        }
+    }
 }
 
 /// Options handed to ffmpeg's demuxer for `url`.
@@ -965,6 +974,17 @@ impl LibMpvPlayer {
         let grace = if self.dash { DASH_STOP_GRACE_SECS } else { 0.1 };
         let _ = self.mpv.set_property("demuxer-termination-timeout", grace);
         let _ = self.mpv.command("stop", &[]);
+        self.renderer.clear();
+    }
+
+    /// True once the stream plays and turns out to have no video track, as
+    /// opposed to one whose first picture is still to come.
+    pub fn is_audio_only(&self) -> bool {
+        self.mpv.get_property::<f64>("time-pos").is_ok()
+            && self
+                .mpv
+                .get_property::<i64>("current-tracks/video/id")
+                .is_err()
     }
 
     /// Called every egui frame from `PlayerScreen::show()`.

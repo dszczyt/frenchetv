@@ -18,6 +18,26 @@ fn reason_for_user(err: &str) -> String {
         .unwrap_or_else(|| "Le flux n'a pas pu démarrer.".to_owned())
 }
 
+/// A message in place of the picture.
+fn show_message(ui: &mut egui::Ui, title: &str, body: &str) {
+    let available = ui.available_size();
+    ui.vertical_centered(|ui| {
+        ui.add_space(available.y / 2.0 - 64.0);
+        ui.set_max_width(available.x.min(720.0));
+        ui.label(
+            RichText::new(title)
+                .font(FontId::proportional(text::TITLE))
+                .color(color::TEXT),
+        );
+        ui.add_space(space::MD);
+        ui.label(
+            RichText::new(body)
+                .font(FontId::proportional(text::BODY))
+                .color(color::TEXT_MUTED),
+        );
+    });
+}
+
 /// Stable id for animating the info-overlay fade in/out.
 fn overlay_anim_id() -> egui::Id {
     egui::Id::new("player_info_overlay")
@@ -66,6 +86,14 @@ impl Player {
             Self::Embedded(p) => p.render_frame(ctx, width, height),
             #[cfg(unix)]
             Self::Subprocess(p) => p.render_frame(ctx, width, height),
+        }
+    }
+
+    fn is_audio_only(&self) -> bool {
+        match self {
+            Self::Embedded(p) => p.is_audio_only(),
+            #[cfg(unix)]
+            Self::Subprocess(_) => false,
         }
     }
 }
@@ -244,24 +272,8 @@ impl PlayerScreen {
 
                 match &self.state {
                     PlayerState::Failed(reason) => {
-                        ui.vertical_centered(|ui| {
-                            ui.add_space(available.y / 2.0 - 64.0);
-                            ui.set_max_width(available.x.min(720.0));
-                            ui.label(
-                                RichText::new(format!(
-                                    "{} : lecture impossible",
-                                    self.channel.name
-                                ))
-                                .font(FontId::proportional(text::TITLE))
-                                .color(color::TEXT),
-                            );
-                            ui.add_space(space::MD);
-                            ui.label(
-                                RichText::new(reason)
-                                    .font(FontId::proportional(text::BODY))
-                                    .color(color::TEXT_MUTED),
-                            );
-                        });
+                        let title = format!("{} : lecture impossible", self.channel.name);
+                        show_message(ui, &title, reason);
                     }
                     PlayerState::Loading => {
                         ui.centered_and_justified(|ui| {
@@ -318,6 +330,10 @@ impl PlayerScreen {
                                     );
                                 });
                             }
+                        }
+                        None if self.player.is_audio_only() => {
+                            let title = format!("{} : son uniquement", self.channel.name);
+                            show_message(ui, &title, "Le flux reçu ne contient pas d'image.");
                         }
                         None => {
                             ui.centered_and_justified(|ui| {
