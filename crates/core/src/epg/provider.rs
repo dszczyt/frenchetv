@@ -74,13 +74,19 @@ impl EpgProvider {
     ///
     /// Never fails: an unreachable feed, a malformed one, or a line-up that
     /// matches nothing all yield an empty `EpgData`.
+    ///
+    /// Takes the lock rather than a locked operator so it can let go before the
+    /// feed: resolving a stream needs the same lock, and holding it through a
+    /// download of tens of megabytes kept a channel from starting meanwhile.
     pub async fn fetch(
         &self,
-        operator: &dyn Operator,
+        operator: &tokio::sync::Mutex<Box<dyn Operator>>,
         channels: &[Channel],
         hours: u8,
     ) -> EpgFetch {
-        if let Ok(Some(data)) = operator.fetch_epg(hours).await {
+        // Bound first: in the `if let` itself, the guard would outlive the call.
+        let own = operator.lock().await.fetch_epg(hours).await;
+        if let Ok(Some(data)) = own {
             tracing::debug!("EPG: served by the operator");
             return EpgFetch {
                 data,
@@ -180,6 +186,10 @@ mod tests {
         }
     }
 
+    fn shared(op: impl Operator + 'static) -> tokio::sync::Mutex<Box<dyn Operator>> {
+        tokio::sync::Mutex::new(Box::new(op))
+    }
+
     /// Operator returning no EPG of its own, like both real ones today.
     struct SilentOperator;
 
@@ -240,7 +250,7 @@ mod tests {
     async fn prefers_the_operator_over_the_feed() {
         let provider = EpgProvider::new(reqwest::Client::new(), "http://unused.invalid", 0);
         let got = provider
-            .fetch(&TalkativeOperator, &[chan("c1", "TF1")], 3)
+            .fetch(&shared(TalkativeOperator), &[chan("c1", "TF1")], 3)
             .await;
         assert!(got.from_operator);
         assert_eq!(
@@ -264,10 +274,43 @@ mod tests {
             0, // never use the cache, so the test is about the feed
         );
         let channels = vec![chan("c1", "TF1"), chan("c2", "Chaîne Absente")];
-        let got = provider.fetch(&SilentOperator, &channels, 24).await;
+        let got = provider.fetch(&shared(SilentOperator), &channels, 24).await;
 
         assert!(!got.from_operator);
         assert_eq!(got.unmatched, vec!["Chaîne Absente"]);
+    }
+
+    #[tokio::test]
+    async fn a_channel_can_start_while_the_feed_downloads() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(wm_path("/slow.xml"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_string(FEED)
+                    .set_delay(std::time::Duration::from_secs(30)),
+            )
+            .mount(&server)
+            .await;
+        let provider = EpgProvider::new(
+            reqwest::Client::new(),
+            format!("{}/slow.xml", server.uri()),
+            0,
+        );
+        let operator = shared(SilentOperator);
+        let channels = [chan("c1", "TF1")];
+
+        let resolve = async {
+            // Only once the feed request is under way.
+            while server.received_requests().await.unwrap().is_empty() {
+                tokio::task::yield_now().await;
+            }
+            operator.try_lock().is_ok()
+        };
+        tokio::select! {
+            _ = provider.fetch(&operator, &channels, 3) => panic!("the feed should still be downloading"),
+            free = resolve => assert!(free, "the operator is locked by the schedule download"),
+        }
     }
 
     #[tokio::test]
@@ -278,7 +321,7 @@ mod tests {
             0,
         );
         let got = provider
-            .fetch(&SilentOperator, &[chan("c1", "TF1")], 3)
+            .fetch(&shared(SilentOperator), &[chan("c1", "TF1")], 3)
             .await;
         assert!(got.data.is_empty());
         assert!(!got.from_operator);
@@ -299,7 +342,7 @@ mod tests {
             0,
         );
         let got = provider
-            .fetch(&SilentOperator, &[chan("c1", "TF1")], 3)
+            .fetch(&shared(SilentOperator), &[chan("c1", "TF1")], 3)
             .await;
         assert!(got.data.is_empty());
     }

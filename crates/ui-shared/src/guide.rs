@@ -166,7 +166,6 @@ pub struct GuideScreen {
     /// which also costs the scheduler its focus priority.
     scroll_pending: bool,
     scroll_offset: f32,
-    viewport_h: f32,
     /// Live video for the focused row, when the platform can supply it.
     /// Desktop renders mpv into an egui texture so it can be painted anywhere;
     /// Android plays in a separate Activity and has none, so it stays `None`
@@ -206,7 +205,6 @@ impl GuideScreen {
             last_focus_row: 0,
             scroll_pending: false,
             scroll_offset: 0.0,
-            viewport_h: 0.0,
             live_texture: None,
             live_fade: 0.0,
             fade_for_row: 0,
@@ -223,6 +221,21 @@ impl GuideScreen {
     /// The channel the cursor is on, if any.
     pub fn focused_channel(&self) -> Option<Channel> {
         self.filtered().get(self.focused_row).map(|c| (*c).clone())
+    }
+
+    /// Put the cursor on a channel and return it, or `None` if the list does not
+    /// offer it — gone from the line-up, or locked.
+    pub fn focus_channel(&mut self, id: &str) -> Option<Channel> {
+        let (row, channel) = self
+            .filtered()
+            .into_iter()
+            .enumerate()
+            .find(|(_, c)| c.id == id && !c.locked)
+            .map(|(row, c)| (row, c.clone()))?;
+        self.focused_row = row;
+        self.focused_prog = 0;
+        self.scroll_pending = true;
+        Some(channel)
     }
 
     /// Where the focused row's preview sits on screen, for the zoom-to-
@@ -507,9 +520,10 @@ impl GuideScreen {
                 if self.scroll_pending {
                     let target = offset_keeping_row_visible(
                         focused_row,
-                        m.row_h,
+                        // `show_rows` puts the item spacing between rows.
+                        m.row_h + ui.spacing().item_spacing.y,
                         self.scroll_offset,
-                        self.viewport_h,
+                        ui.available_height(),
                     );
                     area = area.vertical_scroll_offset(target);
                     self.scroll_pending = false;
@@ -529,9 +543,8 @@ impl GuideScreen {
                 });
 
                 // Remembered for the next focus move: the offset maths needs
-                // to know where the list actually sits and how tall it is.
+                // to know where the list actually sits.
                 self.scroll_offset = out.state.offset.y;
-                self.viewport_h = out.inner_rect.height();
 
                 self.visible = visible;
                 self.visible_focus = visible_focus;
@@ -1019,6 +1032,41 @@ mod tests {
         // Left/Right walk programmes, not rows — no scroll needed.
         g.apply_nav(key(|i| i.right = true), 20, 4, 3);
         assert!(!g.scroll_pending);
+    }
+
+    /// Rows drawn on the first frame after opening the guide on `id`.
+    fn first_frame_opened_on(g: &mut GuideScreen, id: &str) -> Vec<String> {
+        assert!(g.focus_channel(id).is_some());
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(
+                egui::Pos2::ZERO,
+                Vec2::new(1280.0, 800.0),
+            )),
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| {
+            g.show(ctx);
+        });
+        g.visible_channel_ids().to_vec()
+    }
+
+    #[test]
+    fn opening_on_a_channel_far_down_the_list_shows_it() {
+        let mut g = screen(300);
+        let rows = first_frame_opened_on(&mut g, "c250");
+        assert!(rows.contains(&"c250".to_string()), "drawn: {rows:?}");
+        assert_eq!(g.focused_channel().unwrap().id, "c250");
+    }
+
+    #[test]
+    fn a_missing_or_locked_channel_leaves_the_cursor_alone() {
+        let mut g = screen(5);
+        g.channels[3].locked = true;
+        g.show_locked = true;
+        assert!(g.focus_channel("gone").is_none());
+        assert!(g.focus_channel("c3").is_none());
+        assert_eq!(g.focused_row, 0);
     }
 
     #[test]
