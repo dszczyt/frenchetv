@@ -704,6 +704,23 @@ impl ActiveRenderer {
     }
 }
 
+/// Options handed to ffmpeg's demuxer for `url`.
+///
+/// `noparse` keeps a DASH stream stoppable. Once mpv cancels a read, ffmpeg's
+/// dash demuxer (seen with 9.1) answers "success" with an empty packet, and
+/// `av_read_frame` asks its parser for more, forever: mpv never gets its demux
+/// thread back, so the next channel never opens and closing the app hangs.
+/// Only for DASH, whose fMP4 packets are already whole; MPEG-TS and HLS lose
+/// their keyframe flags without the parser, and do stop when cancelled.
+fn demuxer_options(url: &str) -> &'static str {
+    let path = url.split(['?', '#']).next().unwrap_or(url);
+    if path.to_ascii_lowercase().ends_with(".mpd") {
+        "multiple_requests=1,fflags=+noparse"
+    } else {
+        "multiple_requests=1"
+    }
+}
+
 // ── LibMpvPlayer ──────────────────────────────────────────────────────────────
 
 /// Embedded mpv player — renders into egui via `render_frame()` each frame.
@@ -871,7 +888,7 @@ impl LibMpvPlayer {
         // connection to the proxy across requests.
         let _ = self
             .mpv
-            .set_property("demuxer-lavf-o", "multiple_requests=1");
+            .set_property("demuxer-lavf-o", demuxer_options(url));
         // Do NOT set demuxer-lavf-analyzeduration: the default (0 for live streams)
         // is correct. Setting it to 1 caused lavf to read 1 s of live DASH audio
         // during codec probing then "rewind" — replaying that 1 s from its buffer,
@@ -992,5 +1009,29 @@ impl LibMpvPlayer {
             .get_property::<bool>("core-idle")
             .map(|idle| !idle)
             .unwrap_or(false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_dash_streams_are_read_without_a_parser() {
+        for (url, without_parser) in [
+            ("http://127.0.0.1:42775/manifest.mpd", true),
+            ("https://cdn.example/live/index.mpd?device=pc&delay=0", true),
+            ("https://cdn.example/live/INDEX.MPD", true),
+            ("https://cdn.example/live/index.m3u8", false),
+            ("https://cdn.example/live/index.m3u8?from=index.mpd", false),
+            ("http://192.168.1.254/stream.ts", false),
+            ("rtsp://mafreebox.freebox.fr/fbxtv_pub/stream?id=1", false),
+        ] {
+            assert_eq!(
+                demuxer_options(url).contains("noparse"),
+                without_parser,
+                "{url}"
+            );
+        }
     }
 }
