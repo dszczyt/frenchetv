@@ -785,21 +785,19 @@ impl Operator for OrangeOperator {
                     if account_list.len() > 1 {
                         // The line has several accounts and we take the first.
                         // Logged rather than silent so a user connected as the
-                        // wrong one has something to go on.
+                        // wrong one has something to go on. Without the logins,
+                        // which are email addresses and phone numbers.
                         tracing::warn!(
-                            "Orange: {} accounts on this line, selecting the first; \
-                             others: {:?}",
-                            account_list.len(),
-                            account_list
-                                .iter()
-                                .skip(1)
-                                .filter_map(|a| a.get("login").and_then(|v| v.as_str()))
-                                .collect::<Vec<_>>()
+                            "Orange: {} accounts on this line, selecting the first",
+                            account_list.len()
                         );
                     }
                     let first = &account_list[0];
                     let login_val = first.get("login").and_then(|v| v.as_str()).unwrap_or("");
-                    tracing::info!("Orange: selecting account {:?}", login_val);
+                    tracing::info!(
+                        "Orange: selecting the first account (has login: {})",
+                        !login_val.is_empty()
+                    );
                     if !login_val.is_empty() {
                         self.selected_login = Some(login_val.to_string());
                     }

@@ -478,7 +478,14 @@ impl BouyguesOperator {
                 let contact = Self::extract_otp_contact(&html).ok_or_else(|| {
                     OperatorError::AuthFailed("OTP contact (tel/email) not found on page".into())
                 })?;
-                tracing::info!("Bouygues: selecting OTP contact {:?}", contact);
+                tracing::info!(
+                    "Bouygues: selecting OTP contact ({})",
+                    if contact.contains('@') {
+                        "email"
+                    } else {
+                        "phone"
+                    }
+                );
 
                 let values = Self::parse_hidden_inputs(&html);
                 let mut form: Vec<(String, String)> = vec![("maskedValue".into(), contact)];

@@ -871,7 +871,7 @@ impl App {
                         if let Err(e) = cfg.save() {
                             tracing::warn!("Failed to save config: {}", e);
                         }
-                        tracing::info!("Session saved for {}:{}", kind_str, username);
+                        tracing::info!("Session saved for {}", kind_str);
                     }
                     let last = std::mem::take(&mut self.reopen_last_channel)
                         .then(|| last_channel::load(&kind_str))
