@@ -4,6 +4,7 @@ members = [
     "crates/ui-shared",
     "crates/ui-desktop",
     "crates/ui-android",
+    "crates/btv-login",
 ]
 resolver = "2"
 

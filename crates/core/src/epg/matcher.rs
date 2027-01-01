@@ -42,6 +42,10 @@ impl MatchReport {
 const OVERRIDES: &[(&str, &str)] = &[
     ("francelatelevision", "franceinfo"),
     ("rmcstory", "rmcstoryhd"),
+    // Bouygues spellings against the default TNT feed.
+    ("lequipe", "lachainelequipe"),
+    ("lcppublicsenat", "lcp"),
+    ("cpluscinema", "canalpluscinema"),
 ];
 
 /// Strip accents, casing, punctuation and broadcast-quality suffixes.
@@ -170,6 +174,19 @@ mod tests {
         XmltvChannel {
             id: id.into(),
             display_names: names.iter().map(|s| s.to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn matches_bouygues_spellings_to_the_default_feed() {
+        // Left: the Bouygues lineup. Right: xmltv_tnt.xml's display name.
+        for (ours, feed_name) in [
+            ("L'Equipe", "La chaine l’Équipe"),
+            ("LCP Public Senat", "LCP"),
+            ("C+ Cinema(s)", "Canal+ Cinema"),
+        ] {
+            let report = match_channels(&[chan("x", ours)], &[feed_chan("f", &[feed_name])]);
+            assert_eq!(report.matched_count(), 1, "{ours} should match {feed_name}");
         }
     }
 

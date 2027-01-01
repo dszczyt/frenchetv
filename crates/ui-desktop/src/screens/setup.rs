@@ -41,6 +41,11 @@ pub enum SetupAction {
         /// Operator-specific extra credential, if the operator requires one.
         extra: Option<String>,
     },
+    /// User asked to sign in through the operator's embedded WebView (Bouygues);
+    /// caller spawns the login helper, then fetches channels.
+    StartWebviewLogin {
+        operator: OperatorKind,
+    },
 }
 
 impl SetupScreen {
@@ -93,6 +98,10 @@ impl SetupScreen {
                 .selected_operator
                 .as_ref()
                 .is_some_and(|op| op.extra_credential_label().is_some());
+            let webview_login = self
+                .selected_operator
+                .as_ref()
+                .is_some_and(|op| op.uses_webview_login());
 
             match self.field_focus {
                 FieldFocus::OperatorCards => {
@@ -111,7 +120,9 @@ impl SetupScreen {
                         self.selected_operator = Some(op.clone());
                         self.error_message = None;
                         if op.requires_auth() {
-                            self.field_focus = if op.extra_credential_label().is_some() {
+                            self.field_focus = if op.uses_webview_login() {
+                                FieldFocus::Submit
+                            } else if op.extra_credential_label().is_some() {
                                 FieldFocus::Extra
                             } else {
                                 FieldFocus::Username
@@ -149,9 +160,21 @@ impl SetupScreen {
                 }
                 FieldFocus::Submit => {
                     if up {
-                        self.field_focus = FieldFocus::Password;
+                        self.field_focus = if webview_login {
+                            FieldFocus::OperatorCards
+                        } else {
+                            FieldFocus::Password
+                        };
                     }
-                    if enter && !self.loading {
+                    if enter && !self.loading && webview_login {
+                        if let Some(op) = &self.selected_operator {
+                            action = SetupAction::StartWebviewLogin {
+                                operator: op.clone(),
+                            };
+                            self.set_loading(true);
+                        }
+                    }
+                    if enter && !self.loading && !webview_login {
                         if let Some(op) = &self.selected_operator {
                             let extra_ok =
                                 op.extra_credential_label().is_none() || !self.extra.is_empty();
@@ -254,66 +277,79 @@ impl SetupScreen {
                     // Credentials form (only if operator selected)
                     if let Some(op) = &self.selected_operator {
                         if op.requires_auth() {
+                            let webview_login = op.uses_webview_login();
                             let width = 320.0_f32.min(ui.available_width() - 40.0);
-                            ui.allocate_ui_with_layout(
-                                Vec2::new(width, 0.0),
-                                Layout::top_down(Align::Center),
-                                |ui| {
-                                    // Operator-specific extra field (e.g. Bouygues last name).
-                                    if let Some(label) = op.extra_credential_label() {
-                                        field_label(ui, label);
+                            if webview_login {
+                                ui.label(
+                                    RichText::new(
+                                        "La connexion s'ouvre dans la page officielle B.tv.",
+                                    )
+                                    .font(FontId::proportional(text::LABEL))
+                                    .color(color::TEXT_MUTED),
+                                );
+                                ui.add_space(space::SM);
+                            }
+                            if !webview_login {
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(width, 0.0),
+                                    Layout::top_down(Align::Center),
+                                    |ui| {
+                                        // Operator-specific extra field (e.g. Bouygues last name).
+                                        if let Some(label) = op.extra_credential_label() {
+                                            field_label(ui, label);
+                                            let resp = focus_ring(
+                                                ui,
+                                                self.field_focus == FieldFocus::Extra,
+                                                |ui| {
+                                                    ui.add(
+                                                        egui::TextEdit::singleline(&mut self.extra)
+                                                            .desired_width(f32::INFINITY)
+                                                            .font(FontId::proportional(text::BODY)),
+                                                    )
+                                                },
+                                            );
+                                            if resp.gained_focus() {
+                                                self.field_focus = FieldFocus::Extra;
+                                            }
+                                            ui.add_space(space::SM);
+                                        }
+                                        field_label(ui, "Identifiant");
                                         let resp = focus_ring(
                                             ui,
-                                            self.field_focus == FieldFocus::Extra,
+                                            self.field_focus == FieldFocus::Username,
                                             |ui| {
                                                 ui.add(
-                                                    egui::TextEdit::singleline(&mut self.extra)
+                                                    egui::TextEdit::singleline(&mut self.username)
+                                                        .hint_text("email@example.com")
                                                         .desired_width(f32::INFINITY)
                                                         .font(FontId::proportional(text::BODY)),
                                                 )
                                             },
                                         );
                                         if resp.gained_focus() {
-                                            self.field_focus = FieldFocus::Extra;
+                                            self.field_focus = FieldFocus::Username;
                                         }
                                         ui.add_space(space::SM);
-                                    }
-                                    field_label(ui, "Identifiant");
-                                    let resp = focus_ring(
-                                        ui,
-                                        self.field_focus == FieldFocus::Username,
-                                        |ui| {
-                                            ui.add(
-                                                egui::TextEdit::singleline(&mut self.username)
-                                                    .hint_text("email@example.com")
-                                                    .desired_width(f32::INFINITY)
-                                                    .font(FontId::proportional(text::BODY)),
-                                            )
-                                        },
-                                    );
-                                    if resp.gained_focus() {
-                                        self.field_focus = FieldFocus::Username;
-                                    }
-                                    ui.add_space(space::SM);
-                                    field_label(ui, "Mot de passe");
-                                    let resp = focus_ring(
-                                        ui,
-                                        self.field_focus == FieldFocus::Password,
-                                        |ui| {
-                                            ui.add(
-                                                egui::TextEdit::singleline(&mut self.password)
-                                                    .password(true)
-                                                    .hint_text("••••••••")
-                                                    .desired_width(f32::INFINITY)
-                                                    .font(FontId::proportional(text::BODY)),
-                                            )
-                                        },
-                                    );
-                                    if resp.gained_focus() {
-                                        self.field_focus = FieldFocus::Password;
-                                    }
-                                },
-                            );
+                                        field_label(ui, "Mot de passe");
+                                        let resp = focus_ring(
+                                            ui,
+                                            self.field_focus == FieldFocus::Password,
+                                            |ui| {
+                                                ui.add(
+                                                    egui::TextEdit::singleline(&mut self.password)
+                                                        .password(true)
+                                                        .hint_text("••••••••")
+                                                        .desired_width(f32::INFINITY)
+                                                        .font(FontId::proportional(text::BODY)),
+                                                )
+                                            },
+                                        );
+                                        if resp.gained_focus() {
+                                            self.field_focus = FieldFocus::Password;
+                                        }
+                                    },
+                                );
+                            }
 
                             ui.add_space(space::LG);
 
@@ -330,6 +366,8 @@ impl SetupScreen {
                             // Watch TV button, with an inline spinner while loading.
                             let btn_label = if self.loading {
                                 "Connexion…"
+                            } else if webview_login {
+                                "Se connecter à B.tv"
                             } else {
                                 "Regarder la TV"
                             };
@@ -359,6 +397,7 @@ impl SetupScreen {
                             let extra_ok =
                                 op.extra_credential_label().is_none() || !self.extra.is_empty();
                             if clicked
+                                && !webview_login
                                 && !self.username.is_empty()
                                 && !self.password.is_empty()
                                 && extra_ok
@@ -374,6 +413,12 @@ impl SetupScreen {
                                     username: self.username.clone(),
                                     password: self.password.clone(),
                                     extra,
+                                };
+                                self.set_loading(true);
+                            }
+                            if clicked && webview_login {
+                                action = SetupAction::StartWebviewLogin {
+                                    operator: self.selected_operator.clone().unwrap(),
                                 };
                                 self.set_loading(true);
                             }

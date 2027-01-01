@@ -1,5 +1,5 @@
-pub mod player;
+pub mod pair;
 pub mod setup;
 
-pub use player::PlayerScreen;
+pub use pair::PairScreen;
 pub use setup::SetupScreen;

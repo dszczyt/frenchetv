@@ -121,7 +121,8 @@ pub struct InitInfo {
 ///
 /// Strategy (tried in order):
 /// 1. `moov/trak/.../stsd/encv|enca/sinf/schi/tenc` — classic CENC init.
-///    Encryption scheme is read from `sinf/schm` (`cenc`→1, `cbcs`→2).
+///    Encryption scheme is read from `sinf/schm` (`cenc`→1, `cbcs`→2),
+///    else from `scheme_hint`.
 /// 2. `moov/pssh` (Widevine) — CMAF-style init where `tenc` is absent and the
 ///    KID lives in a `pssh` box at the `moov` level.  IV size defaults to 8.
 ///    `scheme_hint` is used as the encryption scheme (caller should supply it
@@ -136,7 +137,7 @@ pub fn parse_init_segment(data: &[u8], scheme_hint: u32) -> Result<Option<InitIn
     };
     // Strategy 1: classic tenc path.
     for trak in boxes(moov.payload).filter(|b| &b.fourcc == b"trak") {
-        if let Some(info) = parse_trak_tenc(trak.payload)? {
+        if let Some(info) = parse_trak_tenc(trak.payload, scheme_hint)? {
             return Ok(Some(info));
         }
     }
@@ -248,7 +249,12 @@ fn extract_kid_from_widevine_pssh(payload: &[u8]) -> Option<[u8; 16]> {
     None
 }
 
-fn parse_trak_tenc(trak: &[u8]) -> Result<Option<InitInfo>> {
+/// Length of the fixed fields a sample entry holds before its child boxes, not
+/// counting the 8-byte box header.
+const VISUAL_ENTRY_FIXED_LEN: usize = 78;
+const AUDIO_ENTRY_FIXED_LEN: usize = 28;
+
+fn parse_trak_tenc(trak: &[u8], scheme_hint: u32) -> Result<Option<InitInfo>> {
     let mdia = match find_box(trak, b"mdia") {
         Some(b) => b,
         None => return Ok(None),
@@ -271,12 +277,13 @@ fn parse_trak_tenc(trak: &[u8]) -> Result<Option<InitInfo>> {
     }
     let entry_data = &stsd.payload[8..];
     // Try encv then enca
-    for enc_type in [b"encv", b"enca"] {
+    for (enc_type, fixed) in [
+        (b"encv", VISUAL_ENTRY_FIXED_LEN),
+        (b"enca", AUDIO_ENTRY_FIXED_LEN),
+    ] {
         if let Some(enc) = find_box(entry_data, enc_type) {
-            // VisualSampleEntry / AudioSampleEntry has a 6-byte reserved + 2-byte data-ref-index
-            // = 8 bytes before nested boxes.  VisualSampleEntry adds 70 bytes of video params.
-            // We just scan children of enc.payload for sinf.
-            if let Some(sinf) = find_box(enc.payload, b"sinf") {
+            let children = enc.payload.get(fixed..).unwrap_or_default();
+            if let Some(sinf) = find_box(children, b"sinf") {
                 // Detect encryption scheme from sinf/schm.
                 // SchemeTypeBox layout: FullBox header (version 1B + flags 3B) + scheme_type 4CC.
                 let encryption_scheme = find_box(sinf.payload, b"schm")
@@ -288,7 +295,7 @@ fn parse_trak_tenc(trak: &[u8]) -> Result<Option<InitInfo>> {
                             1u32
                         }
                     })
-                    .unwrap_or(1u32);
+                    .unwrap_or(scheme_hint);
                 if let Some(schi) = find_box(sinf.payload, b"schi") {
                     if let Some(tenc) = find_box(schi.payload, b"tenc") {
                         return parse_tenc(tenc.payload, encryption_scheme).map(Some);
@@ -303,7 +310,7 @@ fn parse_trak_tenc(trak: &[u8]) -> Result<Option<InitInfo>> {
 fn parse_tenc(payload: &[u8], encryption_scheme: u32) -> Result<InitInfo> {
     // version(1) + flags(3) + reserved(1) + crypt/skip(1) + default_isEncrypted(1) +
     // default_IV_size(1) + default_KID(16)
-    if payload.len() < 20 {
+    if payload.len() < 24 {
         bail!("tenc box too short ({} bytes)", payload.len());
     }
     let default_iv_size = payload[7];
@@ -407,17 +414,17 @@ fn strip_enc_stsd(payload: &[u8]) -> Vec<u8> {
 /// * Reads the original codec type from `sinf/frma`.
 /// * Rebuilds the box with the original fourcc and without the `sinf` child.
 /// * Returns full box bytes (8-byte header + fixed fields + child boxes) or `None`.
-///
-/// Fixed-field sizes (after the 8-byte box header, before child boxes):
-///   `encv` VisualSampleEntry  — 78 bytes
-///   `enca` AudioSampleEntry   — 28 bytes
 fn unprotect_sample_entry(payload: &[u8], is_visual: bool) -> Option<Vec<u8>> {
-    let fixed = if is_visual { 78usize } else { 28usize };
+    let fixed = if is_visual {
+        VISUAL_ENTRY_FIXED_LEN
+    } else {
+        AUDIO_ENTRY_FIXED_LEN
+    };
     if payload.len() < fixed {
         return None;
     }
 
-    let sinf = find_box(payload, b"sinf")?;
+    let sinf = find_box(&payload[fixed..], b"sinf")?;
     let frma = find_box(sinf.payload, b"frma")?;
     if frma.payload.len() < 4 {
         return None;
@@ -655,6 +662,12 @@ pub fn rebuild_segment(
     decrypted_samples: &[Vec<u8>],
     parsed: &ParsedSegment,
 ) -> Vec<u8> {
+    // Nothing was encrypted: nothing to rebuild. Sizes read from `trun` are not
+    // reliable here, a clear track may only give a default size in `tfhd`.
+    if parsed.samples.iter().all(|s| s.enc.is_none()) {
+        return original.to_vec();
+    }
+
     // Build new mdat payload.
     let mut new_mdat_payload: Vec<u8> = Vec::new();
     for s in decrypted_samples {
@@ -787,4 +800,93 @@ fn adjust_trun_data_offset(payload: &[u8], delta: i32) -> Vec<u8> {
     let mut out = payload.to_vec();
     out[8..12].copy_from_slice(&(old + delta).to_be_bytes());
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn iso_box(fourcc: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        push_iso_box(&mut out, fourcc, payload);
+        out
+    }
+
+    /// An init segment laid out like the one Bouygues serves for TF1: an `encv`
+    /// entry whose child boxes come after 78 bytes of video parameters.
+    fn init_with_encrypted_video(kid: [u8; 16], schm: &[u8]) -> Vec<u8> {
+        let tenc = [&[0, 0, 0, 0, 0, 0, 1, 8][..], &kid].concat();
+        let sinf = [
+            iso_box(b"frma", b"avc1"),
+            schm.to_vec(),
+            iso_box(b"schi", &iso_box(b"tenc", &tenc)),
+        ]
+        .concat();
+        let mut params = [0u8; 78];
+        params[7] = 1; // data reference index
+        params[24..28].copy_from_slice(&[0x07, 0x80, 0x04, 0x38]); // 1920x1080
+        let encv = [
+            &params[..],
+            &iso_box(b"avcC", b"codec-config"),
+            &iso_box(b"sinf", &sinf),
+        ]
+        .concat();
+        let stsd = [&[0, 0, 0, 0, 0, 0, 0, 1][..], &iso_box(b"encv", &encv)].concat();
+        [b"stsd", b"stbl", b"minf", b"mdia", b"trak", b"moov"]
+            .iter()
+            .fold(stsd, |inner, fourcc| iso_box(fourcc, &inner))
+    }
+
+    #[test]
+    fn reads_the_key_id_of_an_encrypted_video_track() {
+        let kid = *b"0123456789abcdef";
+        let cenc = iso_box(b"schm", b"\0\0\0\0cenc\0\x01\0\0");
+        // The manifest says CBCS (2). The track's own scheme wins; without one,
+        // the manifest is all we have.
+        for (schm, expected_scheme) in [(&cenc[..], 1), (&[][..], 2)] {
+            let info = parse_init_segment(&init_with_encrypted_video(kid, schm), 2)
+                .unwrap()
+                .expect("the track is encrypted");
+            assert_eq!(info.default_kid, kid);
+            assert_eq!(info.default_iv_size, 8);
+            assert_eq!(info.encryption_scheme, expected_scheme);
+        }
+    }
+
+    #[test]
+    fn leaves_a_clear_segment_untouched() {
+        // Like Bouygues' subtitles: one sample, whose size is not in `trun`.
+        let traf = [
+            iso_box(b"tfhd", &[0, 2, 0, 0, 0, 0, 0, 1]),
+            iso_box(b"trun", &[0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 72]),
+        ]
+        .concat();
+        let segment = [
+            iso_box(b"moof", &iso_box(b"traf", &traf)),
+            iso_box(b"mdat", b"<tt>subtitles</tt>"),
+        ]
+        .concat();
+        let parsed = parse_media_segment(&segment, 8).unwrap();
+        let samples: Vec<_> = parsed
+            .samples
+            .iter()
+            .map(|s| parsed.mdat_payload[s.mdat_offset..s.mdat_offset + s.size].to_vec())
+            .collect();
+        assert_eq!(rebuild_segment(&segment, &samples, &parsed), segment);
+    }
+
+    #[test]
+    fn presents_an_encrypted_video_track_as_plain_h264() {
+        let plain = strip_encryption_from_init(&init_with_encrypted_video([7; 16], &[]));
+        let stsd = find_box_path(
+            &plain,
+            &[b"moov", b"trak", b"mdia", b"minf", b"stbl", b"stsd"],
+        )
+        .unwrap();
+        let entry = boxes(&stsd.payload[8..]).next().unwrap();
+        assert_eq!(&entry.fourcc, b"avc1");
+        assert_eq!(&entry.payload[24..28], &[0x07, 0x80, 0x04, 0x38]);
+        let children: Vec<_> = boxes(&entry.payload[78..]).map(|b| b.fourcc).collect();
+        assert_eq!(children, [*b"avcC"]);
+    }
 }

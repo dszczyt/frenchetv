@@ -35,6 +35,21 @@ impl OperatorKind {
         true
     }
 
+    /// Whether login happens in an embedded WebView running the operator's own
+    /// web client, rather than through a username/password form here.
+    ///
+    /// Bouygues hands out its subscriber Kaltura session only through its web
+    /// login and PFS security module; there is no API to mint one from
+    /// credentials. The setup screen shows a single "connect" button for these
+    /// operators and the app spawns the `btv-login` helper.
+    ///
+    /// Gated to Linux: the helper is proven only on WebKitGTK. On macOS/Windows
+    /// the helper is not implemented, so Bouygues keeps the password form there
+    /// (which loads the channel list but cannot play — the state before this).
+    pub fn uses_webview_login(&self) -> bool {
+        cfg!(target_os = "linux") && matches!(self, Self::Bouygues)
+    }
+
     /// Whether this operator can authenticate through its mobile app instead
     /// of a password.
     ///

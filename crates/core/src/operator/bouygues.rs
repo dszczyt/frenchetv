@@ -1,12 +1,13 @@
 use async_trait::async_trait;
 use serde_json::json;
 
+use super::orange::category_from_name;
 use super::traits::{AuthPhase, Operator, Result};
 use crate::channel::m3u::parse_m3u;
 use crate::channel::{Channel, ChannelCategory, StreamTemplate};
 use crate::epg::EpgData;
 use crate::error::OperatorError;
-use crate::stream::StreamUrl;
+use crate::stream::{ProtectionData, StreamUrl};
 
 const FALLBACK_M3U: &str = include_str!("../../../../assets/channels/bouygues.m3u");
 
@@ -27,6 +28,51 @@ const USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64; rv:84.0) Gecko/2010010
 /// Kaltura OTT partner id for Bouygues B.tv (from the web app config).
 const KALTURA_PARTNER_ID: u32 = 3199;
 
+/// Lineup file types the software Widevine module can open, best first. The
+/// others are for hardware decoders (`_L1`), set-top boxes or trailers.
+const PLAYABLE_FILE_TYPES: [&str; 2] = ["LIVE_OTT_DASH_HD", "LIVE_OTT_DASH_SD"];
+
+/// Query the web app adds to every manifest URL. The gateway answers 400 without
+/// it, empty values included.
+const MANIFEST_QUERY: &str = "network=IN&uid=&apn=&imei=&minrate=1000000&maxrate=4000000\
+                              &rateshaping=40000000&bk-ml=1";
+
+const LICENSE_URL: &str = "https://bt-api-int.bouyguestelecom.fr/api/licenses/v1/widevine";
+
+/// Env var holding the path of a file with a subscriber Kaltura session (KS).
+/// Overrides the standard store below; kept for tests and diagnostics.
+const SUBSCRIBER_KS_FILE_VAR: &str = "FRENCHETV_BOUYGUES_KS_FILE";
+
+/// Standard location of the subscriber KS the `btv-login` helper writes after a
+/// successful B.tv web login, and the persistent WebView profile (cookies) that
+/// lets a refresh re-mint the KS without a fresh sign-in. Both live under the
+/// durable config dir so clearing the cache never logs the user out.
+pub fn subscriber_ks_path() -> Option<std::path::PathBuf> {
+    Some(crate::paths::config_dir()?.join("btv-ks.txt"))
+}
+
+pub fn webview_profile_dir() -> Option<std::path::PathBuf> {
+    Some(crate::paths::config_dir()?.join("btv-webview"))
+}
+
+/// Where this run reads the subscriber KS from: the `FRENCHETV_BOUYGUES_KS_FILE`
+/// file if set, otherwise [`subscriber_ks_path`].
+pub fn ks_store_path() -> Option<std::path::PathBuf> {
+    std::env::var_os(SUBSCRIBER_KS_FILE_VAR)
+        .map(std::path::PathBuf::from)
+        .or_else(subscriber_ks_path)
+}
+
+/// Read a KS from `path`: trimmed, `None` when the file is missing or blank.
+/// Pure (no env, no globals) so it is read fresh on every `resolve_stream` —
+/// that is how a refreshed KS is picked up with no operator rebuild.
+fn read_ks(path: &std::path::Path) -> Option<String> {
+    std::fs::read_to_string(path)
+        .ok()
+        .map(|ks| ks.trim().to_string())
+        .filter(|ks| !ks.is_empty())
+}
+
 /// Bouygues Telecom B.tv (PCTV) operator. **Phased** auth — the live flow as of
 /// 2026 is a Keycloak-brokered CAS login with a one-time-code second factor:
 ///
@@ -41,11 +87,14 @@ const KALTURA_PARTNER_ID: u32 = 3199;
 /// The redirect to `redirect_uri` is halted (see `client`) so the token-bearing
 /// fragment survives.
 ///
-/// NOTE: auth + the channel list work. `fetch_channels` reads the Kaltura lineup
-/// via an anonymous Kaltura session (no PFS needed). Live *playback* is NOT
-/// implemented: it needs an entitled session + a `bt-api-int` Basic credential
-/// minted by a PFS security WASM module that a native client can't reproduce.
-/// See `docs/operators.md` for the full reverse-engineered map.
+/// NOTE: this phased auth is unused on the platforms where
+/// `OperatorKind::uses_webview_login()` is true (Linux): there the app logs in
+/// through the `btv-login` WebView helper instead, and never calls these
+/// methods. `fetch_channels` reads the Kaltura lineup via an anonymous Kaltura
+/// session (no PFS needed), so it works regardless. Live *playback* needs a
+/// subscriber Kaltura session, which only the web app's PFS security WASM module
+/// hands out; the helper writes it to [`ks_store_path`], read fresh on every
+/// `resolve_stream`. See `docs/operators.md` for the full reverse-engineered map.
 pub struct BouyguesOperator {
     /// Follows redirects, EXCEPT it stops at any redirect whose target starts
     /// with `redirect_uri` — that final hop carries the OAuth2 tokens in its URL
@@ -58,6 +107,12 @@ pub struct BouyguesOperator {
     kaltura_login_url: String,
     /// Kaltura `lineup/get` — the channel referentiel.
     channel_list_url: String,
+    /// Kaltura `asset/getPlaybackContext` — turns a channel into a manifest URL.
+    playback_url: String,
+    /// Path of the subscriber-KS store, read fresh on every `resolve_stream`.
+    /// `None` in tests that inject no KS. Production (`new`) points it at
+    /// [`ks_store_path`]; the `btv-login` helper writes there after a web login.
+    ks_path: Option<std::path::PathBuf>,
     redirect_uri: String,
     /// Account holder's last name — kept in case the live CAS form asks for it.
     lastname: Option<String>,
@@ -79,12 +134,16 @@ pub struct BouyguesOperator {
 
 impl BouyguesOperator {
     pub fn new() -> Self {
-        Self::new_with_urls(
+        let mut op = Self::new_with_urls(
             "https://oauth2.bouyguestelecom.fr/authorize",
             "https://api.bgp1.ott.kaltura.com/api_v3/service/ottUser/action/anonymousLogin",
             "https://cache.bgp1.ott.kaltura.com/api_v3/service/lineup/action/get/partnerid/3199",
             OAUTH2_REDIRECT_URI,
-        )
+        );
+        // Only the production constructor reads the real store, so tests never
+        // depend on the developer's own `~/.config/frenchetv/btv-ks.txt`.
+        op.ks_path = ks_store_path();
+        op
     }
 
     /// Construct with custom endpoint URLs — used in tests.
@@ -121,6 +180,10 @@ impl BouyguesOperator {
             oauth2_url: oauth2_url.to_string(),
             kaltura_login_url: kaltura_login_url.to_string(),
             channel_list_url: channel_list_url.to_string(),
+            playback_url:
+                "https://api.bgp1.ott.kaltura.com/api_v3/service/asset/action/getPlaybackContext"
+                    .into(),
+            ks_path: None,
             redirect_uri: redirect_uri.to_string(),
             lastname: None,
             username: None,
@@ -279,8 +342,9 @@ impl BouyguesOperator {
     }
 
     /// Parse the Kaltura `lineup/get` response (`result.objects[]`) into channels.
-    /// Each object: `description` = name, `lcn` = channel number, `id` = Kaltura
-    /// asset id (the playback key), `images[]` = logos. Also tolerates a few other
+    /// Each object: `name`, `lcn` = channel number, `id` = Kaltura asset id (the
+    /// playback key), `images[]` = logos, `tags.genre` = category. `description`
+    /// is NOT a name: some channels put a slogan there. Also tolerates a few other
     /// array locations / field spellings (and the `{body:[…]}` shape in tests).
     fn parse_channels_json(json: &serde_json::Value) -> Vec<Channel> {
         fn pick_str(o: &serde_json::Value, keys: &[&str]) -> Option<String> {
@@ -295,14 +359,17 @@ impl BouyguesOperator {
                 })
             })
         }
-        // Kaltura square/landscape logo: first image with an http url.
+        // Kaltura logo: the square one drawn for dark backgrounds, like ours, else
+        // the first with an http url. The order of `images[]` varies by channel.
         fn pick_image(o: &serde_json::Value) -> Option<String> {
-            o.get("images")?.as_array()?.iter().find_map(|i| {
-                i.get("url")
-                    .and_then(|v| v.as_str())
-                    .filter(|u| u.starts_with("http"))
-                    .map(str::to_string)
-            })
+            let images = o.get("images")?.as_array()?;
+            let url =
+                |i: &serde_json::Value| pick_str(i, &["url"]).filter(|u| u.starts_with("http"));
+            images
+                .iter()
+                .filter(|i| i["imageTypeName"] == "PIC_SQUARE_DARK")
+                .find_map(url)
+                .or_else(|| images.iter().find_map(url))
         }
 
         let arr: Vec<serde_json::Value> = if let Some(a) = json.as_array() {
@@ -326,7 +393,7 @@ impl BouyguesOperator {
         let placeholder = url::Url::parse(PLACEHOLDER_URL).expect("placeholder URL is valid");
         arr.iter()
             .filter_map(|c| {
-                let name = pick_str(c, &["description", "name", "title", "label", "channelName"])?;
+                let name = pick_str(c, &["name", "description", "title", "label", "channelName"])?;
                 let id = pick_str(c, &["StreamURL", "streamUrl", "externalId", "channelId"])
                     .or_else(|| pick_num(c, &["id", "epgChannelNumber"]).map(|n| n.to_string()))?;
                 let number = pick_num(
@@ -343,14 +410,25 @@ impl BouyguesOperator {
                 let logo_url = pick_str(c, &["logoUrl", "logo", "image", "picto", "img"])
                     .filter(|p| p.starts_with("http"))
                     .or_else(|| pick_image(c));
-                let category = pick_str(c, &["category", "genre", "theme"]).unwrap_or_default();
+                let genre = c
+                    .pointer("/tags/genre/objects/0/value")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default();
+                let category = category_for(&name, genre);
+                let stream_template = match playback_ids(c) {
+                    Some((asset, file)) => StreamTemplate::Authenticated {
+                        base_url: url::Url::parse(&format!("kaltura:{asset}/{file}"))
+                            .expect("two integers make a valid URL path"),
+                    },
+                    None => StreamTemplate::Direct(placeholder.clone()),
+                };
                 Some(Channel {
                     id,
                     name,
                     logo_url,
                     number,
-                    category: ChannelCategory::from_group_title(&category),
-                    stream_template: StreamTemplate::Direct(placeholder.clone()),
+                    category,
+                    stream_template,
                     locked: false,
                 })
             })
@@ -553,6 +631,91 @@ impl Default for BouyguesOperator {
     }
 }
 
+/// Map a lineup channel to one of the guide's category tabs.
+///
+/// The name goes first: "Nationale" covers TF1 as well as BFM TV, and "Premium"
+/// covers beIN as well as Canal+.
+fn category_for(name: &str, genre: &str) -> ChannelCategory {
+    match category_from_name(name) {
+        ChannelCategory::Other(_) => {}
+        known => return known,
+    }
+    match genre {
+        "Nationale" => ChannelCategory::Generalist,
+        "Info française" | "Info internationale" => ChannelCategory::News,
+        "Découverte" => ChannelCategory::Documentary,
+        "Cinéma & Séries" => ChannelCategory::Entertainment,
+        other => ChannelCategory::from_group_title(other),
+    }
+}
+
+/// Asset id and media file id to ask playback for, if this lineup entry has a
+/// file we can play.
+fn playback_ids(entry: &serde_json::Value) -> Option<(u64, u64)> {
+    let files = entry.get("mediaFiles")?.as_array()?;
+    let file = PLAYABLE_FILE_TYPES
+        .iter()
+        .find_map(|t| files.iter().find(|f| f["type"] == *t))?;
+    Some((entry.get("id")?.as_u64()?, file.get("id")?.as_u64()?))
+}
+
+/// Build the stream from a `getPlaybackContext` answer.
+fn parse_playback_context(json: &serde_json::Value) -> Result<StreamUrl> {
+    let unavailable = |msg: &str| OperatorError::StreamUnavailable(msg.into());
+
+    if let Some(error) = json.pointer("/result/error") {
+        // An error object (e.g. "Invalid KS format" 500015, or an expired KS)
+        // means the session, not the channel, is the problem → re-login path.
+        tracing::warn!("Bouygues: getPlaybackContext error {}", error["code"]);
+        return Err(OperatorError::SessionExpired(
+            "La session B.tv n'est plus valable : reconnexion à B.tv…".into(),
+        ));
+    }
+    let Some(source) = json.pointer("/result/sources/0") else {
+        let code = json.pointer("/result/messages/0/code");
+        tracing::warn!("Bouygues: no playable source, reason {:?}", code);
+        return Err(unavailable(if code.is_some_and(|c| c == "NotEntitled") {
+            "Cette chaîne n'est pas comprise dans l'abonnement B.tv."
+        } else {
+            "Bouygues refuse la lecture de cette chaîne."
+        }));
+    };
+
+    let url = source["url"].as_str().and_then(|u| url::Url::parse(u).ok());
+    let jwt = source["drm"].as_array().and_then(|drm| {
+        drm.iter()
+            .find(|d| d["scheme"] == "WIDEVINE_CENC")?
+            .get("data")?
+            .as_str()
+    });
+    let (Some(mut url), Some(jwt)) = (url, jwt) else {
+        return Err(unavailable(
+            "Bouygues a renvoyé un flux que l'application ne sait pas lire.",
+        ));
+    };
+    url.set_query(Some(MANIFEST_QUERY));
+
+    // Both endpoints answer 400 without the exact `Accept` the web app sends, or
+    // without any `User-Agent`.
+    let headers = |accept: &str| {
+        vec![
+            ("drm_jwt".to_string(), jwt.to_string()),
+            ("Accept".to_string(), accept.to_string()),
+            ("User-Agent".to_string(), USER_AGENT.to_string()),
+        ]
+    };
+    Ok(StreamUrl {
+        url,
+        auth_header: None,
+        headers: headers("application/json"),
+        protection: Some(ProtectionData {
+            la_url: LICENSE_URL.into(),
+            pssh: None,
+            license_headers: headers("application/octet-stream"),
+        }),
+    })
+}
+
 /// Find the value of `attr="…"` inside a single HTML tag string.
 fn attr_value(tag: &str, attr: &str) -> Option<String> {
     let needle = format!("{}=\"", attr);
@@ -736,27 +899,57 @@ impl Operator for BouyguesOperator {
     }
 
     async fn resolve_stream(&self, channel: &Channel) -> Result<StreamUrl> {
-        // Channels from the fallback M3U carry their real URL directly.
-        if let StreamTemplate::Direct(url) = &channel.stream_template {
-            if url.as_str() != PLACEHOLDER_URL {
+        // A missing channel or flavour is a plain `StreamUnavailable`. A missing
+        // or rejected KS is `SessionExpired`, which the UI re-logs-in and
+        // retries; `InvalidCredentials` is avoided on purpose (it logs the user
+        // out of the account session).
+        let ids = match &channel.stream_template {
+            StreamTemplate::Authenticated { base_url } => base_url.path().split_once('/'),
+            // Channels from the fallback M3U carry their real URL directly.
+            StreamTemplate::Direct(url) if url.as_str() != PLACEHOLDER_URL => {
                 return Ok(StreamUrl::direct(url.clone()));
             }
-        }
+            StreamTemplate::Direct(_) => None,
+        };
+        let Some((Ok(asset), Ok(file))) = ids.map(|(a, f)| (a.parse::<u64>(), f.parse::<u64>()))
+        else {
+            return Err(OperatorError::StreamUnavailable(
+                "Bouygues ne propose pas cette chaîne sur ordinateur.".into(),
+            ));
+        };
+        // Read the KS fresh every time: a refresh just rewrites the store, and
+        // the next resolve picks it up with no operator rebuild.
+        let Some(ks) = self.ks_path.as_deref().and_then(read_ks) else {
+            return Err(OperatorError::SessionExpired(
+                "Connectez-vous à B.tv pour lire les chaînes Bouygues.".into(),
+            ));
+        };
+        let ks = ks.as_str();
 
-        // Live channels come from the Kaltura lineup. Resolving a playable stream
-        // requires an entitled session + the PFS-WASM-minted `bt-api-int` Basic
-        // credential, which a native client cannot reproduce (see
-        // docs/operators.md). Return a plain stream error — NOT InvalidCredentials,
-        // which the UI treats as "session expired" and would log the user out.
-        Err(OperatorError::UnexpectedResponse {
-            status: 501,
-            // Same shape as an operator's refusal: errors print nothing else of a body.
-            body: json!({
-                "description": "La lecture en direct Bouygues n'est pas disponible \
-                                (protection DRM/PFS non supportée)."
-            })
-            .to_string(),
-        })
+        let resp = self
+            .client
+            .post(&self.playback_url)
+            .json(&json!({
+                "apiVersion": "8.7.5",
+                "ks": ks,
+                "assetId": asset,
+                "assetType": "media",
+                "contextDataParams": {
+                    "assetFileIds": file,
+                    "streamerType": "",
+                    "context": "PLAYBACK",
+                    "mediaProtocol": "",
+                    "urlType": "DIRECT",
+                    "adapterData": { "playbackType": {
+                        "objectType": "KalturaStringValue", "value": "LIVE"
+                    } }
+                }
+            }))
+            .timeout(std::time::Duration::from_secs(10))
+            .send()
+            .await?
+            .error_for_status()?;
+        parse_playback_context(&resp.json().await?)
     }
 
     async fn fetch_epg(&self, _hours: u8) -> Result<Option<EpgData>> {
@@ -799,7 +992,7 @@ impl Operator for BouyguesOperator {
 mod tests {
     use super::*;
     use serde_json::json;
-    use wiremock::matchers::{body_string_contains, method, path};
+    use wiremock::matchers::{body_partial_json, body_string_contains, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     /// A throwaway JWT (`{"alg":"none"}.{"exp":…,"id_personne":"42"}.`) with the
@@ -985,11 +1178,13 @@ mod tests {
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
                 "result": { "objects": [
                     {
-                        "id": 2781003, "description": "TF1", "externalId": "TF1", "lcn": 1,
+                        "id": 2781003, "name": "TF1", "description": "TF1",
+                        "externalId": "TF1", "lcn": 1,
                         "images": [{"imageTypeName": "PIC_SQUARE_DARK",
                                     "url": "https://images.example.com/tf1.png"}]
                     },
-                    { "id": 2781050, "description": "Eurosport 1", "externalId": "EUROSPORT1", "lcn": 44 }
+                    { "id": 2781050, "name": "Eurosport 1", "description": "Eurosport 1",
+                      "externalId": "EUROSPORT1", "lcn": 44 }
                 ] }
             })))
             .mount(&mock)
@@ -1006,6 +1201,87 @@ mod tests {
             Some("https://images.example.com/tf1.png")
         );
         assert_eq!(channels[1].number, Some(44));
+    }
+
+    /// One lineup entry in the shape the live API returns (checked 2027-01-01).
+    fn lineup_entry(name: &str, description: &str, genre: &str) -> serde_json::Value {
+        json!({ "result": { "objects": [{
+            "id": 1, "name": name, "description": description, "externalId": name, "lcn": 1,
+            "tags": { "genre": {
+                "objectType": "KalturaMultilingualStringValueArray",
+                "objects": [{ "objectType": "KalturaMultilingualStringValue", "value": genre }]
+            } }
+        }] } })
+    }
+
+    #[test]
+    fn shows_the_channel_name_not_its_marketing_blurb() {
+        // The live lineup fills `description` with a slogan for some channels;
+        // showing it also loses the channel's schedule, which matches on name.
+        let lineup = lineup_entry(
+            "CANAL+ BOX OFFICE",
+            "Les plus grands succès du cinéma récent",
+            "Premium",
+        );
+        let channels = BouyguesOperator::parse_channels_json(&lineup);
+        assert_eq!(channels[0].name, "CANAL+ BOX OFFICE");
+    }
+
+    #[test]
+    fn picks_the_logo_made_for_dark_backgrounds() {
+        // France 2's first image is the black-on-transparent variant, invisible
+        // on the guide's background. Some channels only carry one variant.
+        for (images, expected) in [
+            (
+                json!([
+                    {"imageTypeName": "PIC_LANDSCAPE_LIGHT", "url": "https://i.example/light"},
+                    {"imageTypeName": "PIC_SQUARE_DARK", "url": "https://i.example/dark"}
+                ]),
+                "https://i.example/dark",
+            ),
+            (
+                json!([{"imageTypeName": "PIC_SQUARE_LIGHT", "url": "https://i.example/only"}]),
+                "https://i.example/only",
+            ),
+        ] {
+            let mut lineup = lineup_entry("France 2", "France 2", "Nationale");
+            lineup["result"]["objects"][0]["images"] = images;
+            let channels = BouyguesOperator::parse_channels_json(&lineup);
+            assert_eq!(channels[0].logo_url.as_deref(), Some(expected));
+        }
+    }
+
+    #[test]
+    fn files_channels_under_the_guide_category_tabs() {
+        for (name, genre, expected) in [
+            ("TF1", "Nationale", ChannelCategory::Generalist),
+            (
+                "Paris Premiere",
+                "Généraliste",
+                ChannelCategory::Entertainment,
+            ),
+            ("T18", "Nationale", ChannelCategory::Generalist),
+            // "Nationale" and "Premium" say nothing about content: the name wins.
+            ("BFM TV", "Nationale", ChannelCategory::News),
+            ("Franceinfo", "Nationale", ChannelCategory::News),
+            ("beIN SPORTS 1", "Premium", ChannelCategory::Sports),
+            ("Africa 24", "Info internationale", ChannelCategory::News),
+            ("Europe 1 TV", "Info française", ChannelCategory::News),
+            ("Equidia", "Sport", ChannelCategory::Sports),
+            ("TV Pitchoun", "Jeunesse", ChannelCategory::Kids),
+            ("VASCO", "Découverte", ChannelCategory::Documentary),
+            ("Mezzo", "Musique", ChannelCategory::Music),
+            ("OCS", "Cinéma & Séries", ChannelCategory::Entertainment),
+            ("Bravo", "Divertissement", ChannelCategory::Entertainment),
+            (
+                "Vosges TV",
+                "Régionale",
+                ChannelCategory::Other("régionale".into()),
+            ),
+        ] {
+            let channels = BouyguesOperator::parse_channels_json(&lineup_entry(name, name, genre));
+            assert_eq!(channels[0].category, expected, "{name} / {genre}");
+        }
     }
 
     #[tokio::test]
@@ -1046,21 +1322,159 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_resolve_stream_live_unsupported_keeps_session() {
-        // A Kaltura live channel (placeholder URL) is unplayable (PFS) — it must
-        // error WITHOUT InvalidCredentials, so the UI does not log the user out.
-        let op = BouyguesOperator::new();
-        let channel = Channel {
-            id: "TF1".into(),
-            name: "TF1".into(),
-            logo_url: None,
-            number: Some(1),
-            category: ChannelCategory::Generalist,
-            stream_template: StreamTemplate::Direct(url::Url::parse(PLACEHOLDER_URL).unwrap()),
-            locked: false,
+    async fn asks_to_log_in_when_there_is_no_subscriber_session() {
+        let mock = MockServer::start().await;
+        let (mut op, channel) = playable(&mock, &["LIVE_OTT_DASH_HD"]);
+        op.ks_path = None;
+        // SessionExpired (re-login + retry), not InvalidCredentials (which logs
+        // the user out) nor StreamUnavailable (which just shows a message).
+        match op.resolve_stream(&channel).await {
+            Err(OperatorError::SessionExpired(msg)) => {
+                assert!(msg.contains("Connectez-vous"), "{msg:?}")
+            }
+            other => panic!("expected SessionExpired, got {other:?}"),
+        }
+        assert!(mock.received_requests().await.unwrap().is_empty());
+    }
+
+    /// An operator holding a subscriber session, and the channel it parses from a
+    /// lineup entry offering `file_types`.
+    fn playable(mock: &MockServer, file_types: &[&str]) -> (BouyguesOperator, Channel) {
+        let mut op = BouyguesOperator::new();
+        op.playback_url = format!("{}/getPlaybackContext", mock.uri());
+        // Exercise the real file-backed KS read (constant content, so a shared
+        // file is safe across the parallel tests that call this).
+        let ks_file = std::env::temp_dir().join("btv-ks-playable-test.txt");
+        std::fs::write(&ks_file, "subscriber-ks").unwrap();
+        op.ks_path = Some(ks_file);
+        let mut lineup = lineup_entry("TF1", "TF1", "Nationale");
+        lineup["result"]["objects"][0]["mediaFiles"] = file_types
+            .iter()
+            .enumerate()
+            .map(|(i, t)| json!({ "id": 100 + i, "type": t }))
+            .collect();
+        let channel = BouyguesOperator::parse_channels_json(&lineup).remove(0);
+        (op, channel)
+    }
+
+    #[tokio::test]
+    async fn resolves_a_live_channel_to_its_protected_stream() {
+        let mock = MockServer::start().await;
+        // Asks for the HD file the software Widevine module can open: not the
+        // one reserved to hardware decoders (L1), nor the lower definition.
+        Mock::given(method("POST"))
+            .and(path("/getPlaybackContext"))
+            .and(body_partial_json(json!({
+                "ks": "subscriber-ks", "assetId": 1, "assetType": "media",
+                "contextDataParams": { "assetFileIds": 102, "context": "PLAYBACK" }
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "result": {
+                "sources": [{
+                    "url": "https://bt-api.example/tf1live/index.mpd",
+                    "drm": [
+                        { "scheme": "PLAYREADY_CENC", "data": "playready-jwt" },
+                        { "scheme": "WIDEVINE_CENC", "data": "widevine-jwt" }
+                    ]
+                }]
+            } })))
+            .mount(&mock)
+            .await;
+
+        let (op, channel) = playable(
+            &mock,
+            &[
+                "LIVE_OTT_DASH_HD_L1",
+                "LIVE_OTT_DASH_SD",
+                "LIVE_OTT_DASH_HD",
+            ],
+        );
+        let stream = op.resolve_stream(&channel).await.unwrap();
+
+        // The gateway answers 400 when one of these parameters is missing, even
+        // the empty ones (checked 2027-01-01).
+        assert_eq!(
+            stream.url.as_str(),
+            "https://bt-api.example/tf1live/index.mpd?network=IN&uid=&apn=&imei=\
+             &minrate=1000000&maxrate=4000000&rateshaping=40000000&bk-ml=1"
+        );
+        let header = |list: &[(String, String)], name: &str| {
+            list.iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                .map(|(_, v)| v.clone())
         };
-        let err = op.resolve_stream(&channel).await.unwrap_err();
-        assert!(!matches!(err, OperatorError::InvalidCredentials));
+        assert_eq!(
+            header(&stream.headers, "drm_jwt").as_deref(),
+            Some("widevine-jwt")
+        );
+        assert_eq!(
+            header(&stream.headers, "accept").as_deref(),
+            Some("application/json")
+        );
+        let protection = stream.protection.expect("the stream is encrypted");
+        assert_eq!(
+            protection.la_url,
+            "https://bt-api-int.bouyguestelecom.fr/api/licenses/v1/widevine"
+        );
+        assert_eq!(
+            header(&protection.license_headers, "drm_jwt").as_deref(),
+            Some("widevine-jwt")
+        );
+        assert_eq!(
+            header(&protection.license_headers, "accept").as_deref(),
+            Some("application/octet-stream")
+        );
+        assert!(header(&stream.headers, "user-agent").is_some());
+        assert!(header(&protection.license_headers, "user-agent").is_some());
+    }
+
+    #[tokio::test]
+    async fn explains_why_a_channel_cannot_play() {
+        // Answers recorded from the live API on 2027-01-01.
+        let not_entitled = json!({ "result": {
+            "actions": [{ "type": "BLOCK" }],
+            "messages": [{ "code": "NotEntitled", "message": "Not entitled" }],
+            "sources": []
+        } });
+        let bad_session =
+            json!({ "result": { "error": { "code": "500015", "message": "Invalid KS format" } } });
+        // `session` means the KS is the problem → SessionExpired (re-login);
+        // everything else is a channel problem → StreamUnavailable (just a
+        // message). Never InvalidCredentials: the UI would log the user out.
+        for (answer, file_type, expected, is_session) in [
+            (&not_entitled, "LIVE_OTT_DASH_HD", "abonnement", false),
+            (&bad_session, "LIVE_OTT_DASH_HD", "session", true),
+            (&not_entitled, "LIVE_OTT_DASH_HD_L1", "ordinateur", false),
+        ] {
+            let mock = MockServer::start().await;
+            Mock::given(method("POST"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(answer))
+                .mount(&mock)
+                .await;
+            let (op, channel) = playable(&mock, &[file_type]);
+            let err = op.resolve_stream(&channel).await.unwrap_err();
+            let msg = match (&err, is_session) {
+                (OperatorError::SessionExpired(m), true) => m,
+                (OperatorError::StreamUnavailable(m), false) => m,
+                _ => panic!("wrong error variant for {file_type}: {err:?}"),
+            };
+            assert!(msg.contains(expected), "{msg:?} should mention {expected}");
+        }
+    }
+
+    #[test]
+    fn read_ks_trims_and_treats_blank_or_missing_as_absent() {
+        // The helper writes the KS with a trailing newline; a blank file means
+        // "no session", not an empty KS.
+        let file = std::env::temp_dir().join(format!("btv-read-ks-{}.txt", std::process::id()));
+
+        std::fs::write(&file, "  djJ8-subscriber-ks\n").unwrap();
+        assert_eq!(read_ks(&file).as_deref(), Some("djJ8-subscriber-ks"));
+
+        std::fs::write(&file, "   \n").unwrap();
+        assert_eq!(read_ks(&file), None, "a blank file is not a session");
+
+        std::fs::remove_file(&file).ok();
+        assert_eq!(read_ks(&file), None, "a missing file is not a session");
     }
 
     #[tokio::test]

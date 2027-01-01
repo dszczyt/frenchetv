@@ -1,6 +1,6 @@
-use crate::screens::player::PlayerAction;
+use crate::screens::pair::PairAction;
 use crate::screens::setup::{AuthMethod, SavedLogin, SetupAction};
-use crate::screens::{PlayerScreen, SetupScreen};
+use crate::screens::{PairScreen, SetupScreen};
 use crate::text_prompt;
 use android_activity::AndroidApp;
 use frenchetv_core::last_channel;
@@ -8,6 +8,7 @@ use frenchetv_core::{
     AuthPhase, Channel, Config, OperatorError, OperatorKind, OperatorRegistry, StreamUrl,
 };
 use std::collections::HashMap;
+use std::sync::atomic::AtomicBool;
 use std::sync::{mpsc, Arc, Mutex};
 use tokio::sync::Mutex as TokioMutex;
 use ui_shared::guide::{GuideAction, GuideScreen};
@@ -40,13 +41,17 @@ enum AsyncMsg {
     SessionExpired,
     /// Schedule data arrived. Best-effort: the guide works without it.
     EpgOk(Box<frenchetv_core::EpgData>),
+    /// A companion KS arrived and was stored — load the Bouygues channel list.
+    KsPaired,
+    KsPairFailed,
 }
 
 enum Screen {
     Setup(SetupScreen),
+    /// Companion pairing: waiting to receive a Bouygues KS over the LAN.
+    Pair(PairScreen),
     PushWait(PushWaitScreen),
     Guide(Box<GuideScreen>),
-    Player(PlayerScreen),
 }
 
 /// Minimal push-wait screen for TV: animated dots while polling.
@@ -108,7 +113,8 @@ pub struct App {
     channels: Vec<Channel>,
     current_operator: Option<SharedOperator>,
     current_session: Option<(String, String)>,
-    /// Channel being resolved — stored so StreamOk can construct PlayerScreen.
+    /// Channel being resolved — stored so StreamOk can match the result and
+    /// save it as the last-played channel before launching the native player.
     pending_channel: Option<Channel>,
     /// Credentials to persist once auth succeeds. Held rather than written at
     /// submit time so a rejected password is never stored.
@@ -178,14 +184,26 @@ impl App {
         // Attempt session restore from saved credentials.
         let kind_str = config.operator.kind.clone();
         let username = config.operator.username.clone();
+        let mut restored = false;
         if !kind_str.is_empty() && !username.is_empty() {
             if let Some(kind) = OperatorKind::from_config_str(&kind_str) {
                 if let Some(token) =
                     crate::credentials::load_session(&app.android_app, &kind_str, &username)
                 {
                     app.start_restore_session(kind, kind_str, username, token);
+                    restored = true;
                 }
             }
+        }
+        // Bouygues is paired, not logged in: it has no keyring token or username,
+        // only the transferred KS on disk. Restore straight to its channel list
+        // when that KS exists, so pairing survives a restart (matches desktop).
+        if !restored
+            && frenchetv_core::operator::bouygues::subscriber_ks_path()
+                .map(|p| p.exists())
+                .unwrap_or(false)
+        {
+            app.start_bouygues_channels();
         }
 
         log::info!("App::new: done");
@@ -482,9 +500,88 @@ impl App {
         SetupScreen::with_saved(available, saved)
     }
 
+    /// Start companion pairing: bind the LAN listener, show its URL + QR, and
+    /// wait on a background thread for a desktop/phone to POST the KS. The TV
+    /// cannot mint the KS itself, so this is how Bouygues is set up here.
+    fn start_pairing(&mut self) {
+        let pairing = match frenchetv_core::companion::Pairing::bind() {
+            Ok(p) => p,
+            Err(e) => {
+                let mut s = self.fresh_setup_screen();
+                s.set_error(format!("Appairage impossible : {e}"));
+                self.screen = Screen::Setup(s);
+                return;
+            }
+        };
+        let url = pairing.url();
+        let qr = frenchetv_core::companion::qr_matrix(&url);
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.screen = Screen::Pair(PairScreen::new(url, qr, cancel.clone()));
+
+        let tx = self.tx.clone();
+        let ctx = self.egui_ctx.clone();
+        let cancelled = cancel.clone();
+        std::thread::spawn(move || {
+            match pairing.serve(cancel) {
+                Some(ks) => {
+                    if let Err(e) = frenchetv_core::companion::store_ks(&ks) {
+                        log::error!("store_ks failed: {e}");
+                    }
+                    let _ = tx.send(AsyncMsg::KsPaired);
+                }
+                // Stopped on its own (too many bad attempts), not by the user:
+                // surface it so the screen does not wait forever.
+                None if !cancelled.load(std::sync::atomic::Ordering::Relaxed) => {
+                    let _ = tx.send(AsyncMsg::KsPairFailed);
+                }
+                None => {}
+            }
+            ctx.request_repaint();
+        });
+    }
+
+    /// Load the Bouygues channel list after a KS was paired in. No web login
+    /// runs on the TV: `fetch_channels` reads the public Kaltura lineup and
+    /// `resolve_stream` uses the KS just written to disk.
+    fn start_bouygues_channels(&self) {
+        let tx = self.tx.clone();
+        let ctx = self.egui_ctx.clone();
+        let kind = OperatorKind::Bouygues;
+        let kind_str = kind.config_str().to_string();
+        self.rt.spawn(async move {
+            let op = OperatorRegistry::build(&kind);
+            match op.fetch_channels().await {
+                Ok(channels) => {
+                    let session_token = op.session_token().map(str::to_string);
+                    let username = op.account_name().map(str::to_string).unwrap_or_default();
+                    let shared = Arc::new(TokioMutex::new(op));
+                    let _ = tx.send(AsyncMsg::ChannelsOk {
+                        channels,
+                        operator: shared,
+                        session_token,
+                        kind_str,
+                        username,
+                    });
+                }
+                Err(e) => {
+                    let _ = tx.send(AsyncMsg::ChannelsErr(e.to_string()));
+                }
+            }
+            ctx.request_repaint();
+        });
+    }
+
     fn drain_async_messages(&mut self, ctx: &egui::Context) {
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
+                AsyncMsg::KsPaired => {
+                    self.start_bouygues_channels();
+                }
+                AsyncMsg::KsPairFailed => {
+                    let mut s = self.fresh_setup_screen();
+                    s.set_error("Appairage interrompu. Réessaie.".to_string());
+                    self.screen = Screen::Setup(s);
+                }
                 AsyncMsg::AuthErr(err) => {
                     // Never persist a password the operator just rejected.
                     self.pending_credentials = None;
@@ -552,11 +649,14 @@ impl App {
                     // Another channel may have been picked while the last one
                     // was being reopened: only the latest request plays.
                     if let Some(channel) = self.pending_channel.take_if(|c| c.id == channel_id) {
+                        // The native ExoPlayer Activity owns the screen and input
+                        // while playing; egui stays on the guide underneath, so
+                        // its Back returns straight here instead of to a dead
+                        // egui player screen.
                         crate::player::exoplayer::launch_player(&self.android_app, &stream);
                         if let Some((kind_str, _)) = &self.current_session {
                             last_channel::save(kind_str, &channel.id);
                         }
-                        self.screen = Screen::Player(PlayerScreen::new(channel));
                     }
                 }
                 AsyncMsg::StreamErr(err) => {
@@ -641,7 +741,15 @@ impl eframe::App for App {
                             text_prompt::Poll::Failed => setup.finish_edit(None),
                         }
                     }
+                    SetupAction::StartPairing { .. } => {
+                        self.start_pairing();
+                    }
                     SetupAction::None => {}
+                }
+            }
+            Screen::Pair(pair) => {
+                if let PairAction::Cancel = pair.show(ctx) {
+                    self.screen = Screen::Setup(self.fresh_setup_screen());
                 }
             }
             Screen::PushWait(pw) => {
@@ -656,34 +764,6 @@ impl eframe::App for App {
                 }
                 GuideAction::None => {}
             },
-            Screen::Player(player) => {
-                let channels = self.channels.clone();
-                let current_id = player.channel.id.clone();
-                match player.show(ctx) {
-                    PlayerAction::Back => {
-                        self.screen = Screen::Guide(self.make_guide(channels));
-                    }
-                    PlayerAction::NextChannel => {
-                        if let Some(idx) = channels.iter().position(|c| c.id == current_id) {
-                            let next = channels[(idx + 1) % channels.len()].clone();
-                            self.start_resolve_stream(next);
-                        }
-                    }
-                    PlayerAction::PrevChannel => {
-                        if let Some(idx) = channels.iter().position(|c| c.id == current_id) {
-                            if !channels.is_empty() {
-                                let prev = if idx == 0 {
-                                    channels.len() - 1
-                                } else {
-                                    idx - 1
-                                };
-                                self.start_resolve_stream(channels[prev].clone());
-                            }
-                        }
-                    }
-                    PlayerAction::None => {}
-                }
-            }
         }
     }
 }

@@ -22,6 +22,12 @@ pub fn launch_player(app: &AndroidApp, stream: &StreamUrl) {
     let activity = unsafe { jni::objects::JObject::from_raw(app.activity_as_ptr() as *mut _) };
 
     if let Err(e) = do_launch_player(&mut env, &activity, stream) {
+        // The jni error alone only says "JavaException"; print the Java-side
+        // stacktrace (class not found, activity not in manifest, …) to logcat.
+        if matches!(e, jni::errors::Error::JavaException) {
+            let _ = env.exception_describe();
+            let _ = env.exception_clear();
+        }
         log::error!("JNI: launch_player failed: {:?}", e);
     }
 }
@@ -32,7 +38,22 @@ fn do_launch_player(
     stream: &StreamUrl,
 ) -> jni::errors::Result<()> {
     let intent_class = env.find_class("android/content/Intent")?;
-    let player_class = env.find_class("com/frenchetv/PlayerActivity")?;
+    // `find_class` on a thread attached from native uses the system class loader,
+    // which cannot see app classes (only framework ones like Intent). Load the
+    // app's own Activity through the Activity's class loader instead.
+    let loader = env
+        .call_method(activity, "getClassLoader", "()Ljava/lang/ClassLoader;", &[])?
+        .l()?;
+    let name = env.new_string("com.frenchetv.PlayerActivity")?;
+    let player_class: jni::objects::JClass = env
+        .call_method(
+            &loader,
+            "loadClass",
+            "(Ljava/lang/String;)Ljava/lang/Class;",
+            &[JValue::Object(&name.into())],
+        )?
+        .l()?
+        .into();
     let intent = env.new_object(
         &intent_class,
         "(Landroid/content/Context;Ljava/lang/Class;)V",
@@ -64,7 +85,7 @@ fn do_launch_player(
         )?;
     }
 
-    // putExtra("license_url", value) for DRM
+    // putExtra("license_url", value) + license request headers for DRM
     if let Some(prot) = &stream.protection {
         let k3 = env.new_string("license_url")?;
         let v3 = env.new_string(&prot.la_url)?;
@@ -74,7 +95,13 @@ fn do_launch_player(
             "(Ljava/lang/String;Ljava/lang/String;)Landroid/content/Intent;",
             &[JValue::Object(&k3.into()), JValue::Object(&v3.into())],
         )?;
+        put_headers(env, &intent, "license_headers", &prot.license_headers)?;
     }
+
+    // Per-request headers (e.g. the Chrome User-Agent Bouygues' DASH needs, without
+    // which the manifest fetch is rejected 400). ExoPlayer applies them to the MPD
+    // and every media segment.
+    put_headers(env, &intent, "req_headers", &stream.headers)?;
 
     // activity.startActivity(intent)
     env.call_method(
@@ -84,5 +111,32 @@ fn do_launch_player(
         &[JValue::Object(&intent)],
     )?;
 
+    Ok(())
+}
+
+/// Put a header list as one extra, joined `"k\nv\nk\nv"` (header values never
+/// contain newlines). PlayerActivity splits it back into a request-property map.
+fn put_headers(
+    env: &mut jni::JNIEnv,
+    intent: &jni::objects::JObject,
+    key: &str,
+    headers: &[(String, String)],
+) -> jni::errors::Result<()> {
+    if headers.is_empty() {
+        return Ok(());
+    }
+    let joined = headers
+        .iter()
+        .map(|(k, v)| format!("{k}\n{v}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let k = env.new_string(key)?;
+    let v = env.new_string(&joined)?;
+    env.call_method(
+        intent,
+        "putExtra",
+        "(Ljava/lang/String;Ljava/lang/String;)Landroid/content/Intent;",
+        &[JValue::Object(&k.into()), JValue::Object(&v.into())],
+    )?;
     Ok(())
 }
