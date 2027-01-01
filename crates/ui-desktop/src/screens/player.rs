@@ -7,6 +7,17 @@ use egui_phosphor::regular as icon;
 use frenchetv_core::Channel;
 use frenchetv_core::StreamUrl;
 
+/// What to show for a stream error. Only the operator's own explanation, when it
+/// gave one: the rest of an error can hold session ids and signed URLs, and is
+/// in the log.
+fn reason_for_user(err: &str) -> String {
+    err.find('{')
+        .and_then(|start| serde_json::from_str::<serde_json::Value>(&err[start..]).ok())
+        .and_then(|body| Some(body.get("description")?.as_str()?.replace("\\n", "\n")))
+        .map(|description| description.chars().take(300).collect())
+        .unwrap_or_else(|| "Le flux n'a pas pu démarrer.".to_owned())
+}
+
 /// Stable id for animating the info-overlay fade in/out.
 fn overlay_anim_id() -> egui::Id {
     egui::Id::new("player_info_overlay")
@@ -16,6 +27,8 @@ fn overlay_anim_id() -> egui::Id {
 enum PlayerState {
     Loading,
     Playing,
+    /// The stream could not be started; holds the reason to show.
+    Failed(String),
 }
 
 /// Either backend. See `player::mpv_ipc` for why the second one exists —
@@ -117,6 +130,15 @@ impl PlayerScreen {
         self.state == PlayerState::Playing
     }
 
+    /// The stream could not be started: silence whatever was playing before and
+    /// say why, with the way back on screen until the user takes it.
+    pub fn set_error(&mut self, err: &str) {
+        self.player.stop();
+        self.state = PlayerState::Failed(reason_for_user(err));
+        self.info_visible = true;
+        self.info_hide_timer = f32::INFINITY;
+    }
+
     pub fn new(channel: Channel, egui_ctx: egui::Context, force_software: bool) -> Self {
         #[cfg(unix)]
         let player = if std::env::var_os("FRENCHETV_MPV_SUBPROCESS").is_some() {
@@ -195,7 +217,10 @@ impl PlayerScreen {
             if self.info_hide_timer <= 0.0 {
                 self.info_visible = false;
             }
-            ctx.request_repaint();
+            // Under an error it stays up for good: nothing to animate.
+            if self.info_hide_timer.is_finite() {
+                ctx.request_repaint();
+            }
         }
 
         // Fade the overlay in/out instead of snapping it, and keep repainting
@@ -217,7 +242,27 @@ impl PlayerScreen {
                 let w = available.x as u32;
                 let h = available.y as u32;
 
-                match self.state {
+                match &self.state {
+                    PlayerState::Failed(reason) => {
+                        ui.vertical_centered(|ui| {
+                            ui.add_space(available.y / 2.0 - 64.0);
+                            ui.set_max_width(available.x.min(720.0));
+                            ui.label(
+                                RichText::new(format!(
+                                    "{} : lecture impossible",
+                                    self.channel.name
+                                ))
+                                .font(FontId::proportional(text::TITLE))
+                                .color(color::TEXT),
+                            );
+                            ui.add_space(space::MD);
+                            ui.label(
+                                RichText::new(reason)
+                                    .font(FontId::proportional(text::BODY))
+                                    .color(color::TEXT_MUTED),
+                            );
+                        });
+                    }
                     PlayerState::Loading => {
                         ui.centered_and_justified(|ui| {
                             ui.vertical_centered(|ui| {
@@ -343,6 +388,32 @@ impl PlayerScreen {
 
 impl Drop for PlayerScreen {
     fn drop(&mut self) {
+        // Also sets the grace period that destroying mpv relies on.
         self.player.stop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::reason_for_user;
+
+    #[test]
+    fn a_stream_error_shows_the_operators_explanation_and_nothing_private() {
+        let refused = r#"unexpected response: status 403, body: {"sessionId":"OTV-secret","message":"Information","description":"Cette chaîne ne fait pas partie de votre offre actuelle."}"#;
+        let generic = "Le flux n'a pas pu démarrer.";
+        for (err, shown) in [
+            (
+                refused,
+                "Cette chaîne ne fait pas partie de votre offre actuelle.",
+            ),
+            (
+                "MPD fetch failed: error sending request for url (https://cdn.example/secret/a.mpd)",
+                generic,
+            ),
+            (r#"status 500, body: {"sessionId":"OTV-secret"}"#, generic),
+            (r#"status 502, body: {"sessionId":"OTV-sec"#, generic),
+        ] {
+            assert_eq!(reason_for_user(err), shown, "for {err}");
+        }
     }
 }
