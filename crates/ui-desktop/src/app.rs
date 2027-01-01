@@ -300,12 +300,16 @@ impl App {
             let mut op = OperatorRegistry::build(&kind);
             if let Err(e) = op.restore_session(&token).await {
                 tracing::info!("Session restore failed ({}); showing setup screen", e);
-                keyring_session::clear_session(&kind_str, &username);
                 // Must send something here: the app started on `Screen::Restoring`
                 // (no operator picker) precisely because a saved session looked
                 // usable — if this branch returns silently, that screen has no
                 // other way to know the restore failed and is stuck forever.
-                let _ = tx.send(AsyncMsg::SessionExpired);
+                let _ = tx.send(if e.keeps_session() {
+                    AsyncMsg::ChannelsErr(e.to_string())
+                } else {
+                    keyring_session::clear_session(&kind_str, &username);
+                    AsyncMsg::SessionExpired
+                });
                 ctx.request_repaint();
                 return;
             }
