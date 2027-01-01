@@ -17,7 +17,7 @@ use jni::objects::{JObject, JString, JValue, JValueOwned};
 const LOGIN_KEY: &str = "login";
 
 /// Run `f` with an attached JNI env and the activity object.
-fn with_env<T>(
+pub(crate) fn with_env<T>(
     app: &AndroidApp,
     what: &str,
     f: impl FnOnce(&mut jni::JNIEnv, &JObject) -> jni::errors::Result<T>,
@@ -37,7 +37,9 @@ fn with_env<T>(
         }
     };
     let activity = unsafe { JObject::from_raw(app.activity_as_ptr() as *mut _) };
-    match f(&mut env, &activity) {
+    // The UI thread never returns to Java, so without a frame of their own the
+    // local references made here would pile up until the VM aborts.
+    match env.with_local_frame(16, |env| f(env, &activity)) {
         Ok(v) => Some(v),
         Err(e) => {
             log::error!("JNI: {} failed: {:?}", what, e);
@@ -60,7 +62,7 @@ const CLASS: &str = "com.frenchetv.CredentialStore";
 /// DexPathList covers only `/system/lib`, so every class from this APK comes
 /// back as ClassNotFoundException. Going through the activity's own class
 /// loader works from any thread.
-fn load_app_class<'a>(
+pub(crate) fn load_app_class<'a>(
     env: &mut jni::JNIEnv<'a>,
     activity: &JObject,
     name: &str,

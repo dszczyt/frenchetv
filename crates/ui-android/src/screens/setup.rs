@@ -1,7 +1,5 @@
 use egui::{Color32, FontId, Key, RichText, Vec2};
 
-use crate::screens::keyboard::{KeyboardAction, OnScreenKeyboard};
-
 const LOGO_BYTES: &[u8] = include_bytes!("../../../../assets/logo.png");
 use frenchetv_core::{OperatorKind, OperatorRegistry};
 
@@ -26,7 +24,7 @@ pub enum AuthMethod {
     App,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 enum FieldKind {
     Username,
     Password,
@@ -61,8 +59,7 @@ struct Metrics {
 impl Metrics {
     fn for_height(h: f32) -> Self {
         if h < 620.0 {
-            // Compact: ~330pt of content inside a ~540pt budget, leaving room
-            // to sit beside the keyboard rather than under it.
+            // Compact: ~330pt of content inside a ~540pt budget.
             Self {
                 top: 8.0,
                 logo_h: 34.0,
@@ -109,7 +106,9 @@ pub struct SetupScreen {
     password: String,
     error_message: Option<String>,
     loading: bool,
-    keyboard: OnScreenKeyboard,
+    /// The field whose text prompt is open. Kept apart from `field_focus`: the
+    /// text belongs to the field that asked for it.
+    editing: Option<FieldKind>,
     /// Hidden entirely when the device cannot store credentials (API < 23).
     remember_available: bool,
     remember: bool,
@@ -128,7 +127,7 @@ pub struct SavedLogin {
 }
 
 impl SavedLogin {
-    /// Newline-separated: the on-screen keyboard cannot type one.
+    /// Newline-separated: `finish_edit` lets none into a field.
     pub fn encode(&self) -> String {
         format!(
             "{}\n{}\n{}",
@@ -157,6 +156,13 @@ pub enum SetupAction {
     None,
     /// "Remember me" was just unticked: erase the stored login now.
     ForgetLogin,
+    /// Ask the user for a text with the system keyboard, then hand it to
+    /// `finish_edit`.
+    EditText {
+        title: &'static str,
+        value: String,
+        secret: bool,
+    },
     StartAuth {
         operator: OperatorKind,
         username: String,
@@ -174,7 +180,7 @@ impl SetupScreen {
             password: String::new(),
             error_message: None,
             loading: false,
-            keyboard: OnScreenKeyboard::new(),
+            editing: None,
             remember_available: false,
             remember: false,
             saved: None,
@@ -239,15 +245,46 @@ impl SetupScreen {
         }
     }
 
+    /// Whether a text prompt is open, and `finish_edit` is awaited.
+    pub fn is_editing(&self) -> bool {
+        self.editing.is_some()
+    }
+
+    fn start_edit(&mut self, kind: FieldKind) -> SetupAction {
+        self.editing = Some(kind);
+        let (title, value) = match kind {
+            FieldKind::Username => ("Identifiant", &self.username),
+            FieldKind::Password => ("Mot de passe", &self.password),
+        };
+        SetupAction::EditText {
+            title,
+            value: value.clone(),
+            secret: kind == FieldKind::Password,
+        }
+    }
+
+    /// Close the edit; `None` leaves the field as it was.
+    pub fn finish_edit(&mut self, text: Option<String>) {
+        let (Some(kind), Some(mut text)) = (self.editing.take(), text) else {
+            return;
+        };
+        // A pasted newline would corrupt the saved login, which is
+        // newline-separated.
+        text.retain(|c| !c.is_control());
+        match kind {
+            FieldKind::Username => self.username = text,
+            FieldKind::Password => self.password = text,
+        }
+    }
+
     pub fn show(&mut self, ctx: &egui::Context) -> SetupAction {
         let mut action = SetupAction::None;
         let operators = OperatorRegistry::all();
         let op_count = operators.len();
 
-        // While the keyboard is open it owns every key press. The form must not
-        // also act on them, or one D-pad press would move both the key cursor
-        // and the field focus.
-        if !self.keyboard.is_open() {
+        // The text prompt is a window of its own and owns every key press while
+        // it is open.
+        if !self.is_editing() {
             let (left, right, up, down, enter) = ctx.input(|i| {
                 (
                     i.key_pressed(Key::ArrowLeft),
@@ -309,7 +346,7 @@ impl SetupScreen {
                         };
                     }
                     if enter {
-                        self.keyboard.open();
+                        action = self.start_edit(FieldKind::Username);
                     }
                 }
                 FieldFocus::Password => {
@@ -324,7 +361,7 @@ impl SetupScreen {
                         };
                     }
                     if enter {
-                        self.keyboard.open();
+                        action = self.start_edit(FieldKind::Password);
                     }
                 }
                 FieldFocus::Remember => {
@@ -381,25 +418,17 @@ impl SetupScreen {
             }
         }
 
-        let m = Metrics::for_height(ctx.screen_rect().height());
+        if self.is_editing() {
+            // Nothing in the prompt's window wakes egui, and the caller has to
+            // come back for the text.
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        }
 
-        // With the keyboard open the form is confined to the left column and
-        // the keyboard occupies the right, so both are fully visible at once.
-        // Closed, the form uses the whole panel.
-        let screen = ctx.screen_rect();
-        let form_rect = if self.keyboard.is_open() {
-            egui::Rect::from_min_size(
-                screen.min,
-                egui::vec2(screen.width() * 0.50, screen.height()),
-            )
-        } else {
-            screen
-        };
+        let m = Metrics::for_height(ctx.screen_rect().height());
 
         egui::CentralPanel::default()
             .frame(egui::Frame::none().fill(Color32::from_rgb(13, 15, 20)))
             .show(ctx, |ui| {
-                ui.allocate_new_ui(egui::UiBuilder::new().max_rect(form_rect), |ui| {
                     ui.vertical_centered(|ui| {
                         ui.add_space(m.top);
 
@@ -698,28 +727,14 @@ impl SetupScreen {
                             );
                         }
                     });
-                });
             });
-
-        if self.keyboard.is_open() {
-            // Borrow only the field being edited, so the keyboard never needs to
-            // know which one it is.
-            let target = match self.field_focus {
-                FieldFocus::Password => &mut self.password,
-                _ => &mut self.username,
-            };
-            if self.keyboard.show(ctx, target) == KeyboardAction::Close {
-                self.keyboard.close();
-            }
-        }
 
         action
     }
 
     /// Render-only field. Deliberately not an `egui::TextEdit`: a focused
-    /// TextEdit asks egui for keyboard input, which on Android opens the system
-    /// IME whose text never reaches this app (see `keyboard.rs`). Drawing the
-    /// value ourselves keeps the IME out of the picture entirely.
+    /// TextEdit opens the system keyboard on this window, whose text winit never
+    /// reads. The text is typed in `TextPrompt.kt` instead.
     #[allow(clippy::too_many_arguments)]
     fn field(
         ui: &mut egui::Ui,
@@ -901,6 +916,15 @@ mod tests {
         }
     }
 
+    /// What the prompt opened on `focus` is asked to edit.
+    fn open_prompt(s: &mut SetupScreen, focus: FieldFocus) -> (String, bool) {
+        s.field_focus = focus;
+        match press(s, Key::Enter) {
+            SetupAction::EditText { value, secret, .. } => (value, secret),
+            _ => panic!("no prompt opened"),
+        }
+    }
+
     #[test]
     fn saved_password_only_goes_to_the_operator_it_belongs_to() {
         let sent = |op| Some((op, "user@example.com".to_string(), "s3cret".to_string()));
@@ -963,5 +987,44 @@ mod tests {
         ] {
             assert_eq!(SavedLogin::decode(blob), None, "{blob:?}");
         }
+    }
+
+    #[test]
+    fn typed_text_lands_in_the_field_that_asked_for_it() {
+        let mut s = SetupScreen::new();
+        s.username = "old@example.com".into();
+
+        let asked = open_prompt(&mut s, FieldFocus::Username);
+        assert_eq!(asked, ("old@example.com".to_string(), false));
+        s.finish_edit(Some("me@example.com".into()));
+
+        let asked = open_prompt(&mut s, FieldFocus::Password);
+        assert_eq!(asked, (String::new(), true), "password must be masked");
+        s.finish_edit(Some("p#€\"\\ é{~}!\n".into()));
+
+        assert_eq!(s.username, "me@example.com");
+        assert_eq!(s.password, "p#€\"\\ é{~}!", "only the newline goes");
+    }
+
+    #[test]
+    fn a_failed_prompt_keeps_the_field_and_gives_the_form_back() {
+        let mut s = SetupScreen::new();
+        s.password = "kept".into();
+        open_prompt(&mut s, FieldFocus::Password);
+        s.finish_edit(None);
+
+        assert_eq!(s.password, "kept");
+        press(&mut s, Key::ArrowUp);
+        assert_eq!(s.field_focus, FieldFocus::Username);
+    }
+
+    #[test]
+    fn the_form_ignores_keys_while_the_prompt_is_open() {
+        let mut s = SetupScreen::new();
+        open_prompt(&mut s, FieldFocus::Password);
+
+        assert!(matches!(press(&mut s, Key::Enter), SetupAction::None));
+        press(&mut s, Key::ArrowUp);
+        assert_eq!(s.field_focus, FieldFocus::Password);
     }
 }

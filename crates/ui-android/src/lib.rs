@@ -64,3 +64,5 @@ mod player;
 #[cfg(any(target_os = "android", test))]
 #[cfg_attr(not(target_os = "android"), allow(dead_code, unused_imports))]
 mod screens;
+#[cfg(target_os = "android")]
+mod text_prompt;

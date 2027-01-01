@@ -1,6 +1,7 @@
 use crate::screens::player::PlayerAction;
 use crate::screens::setup::{AuthMethod, SavedLogin, SetupAction};
 use crate::screens::{PlayerScreen, SetupScreen};
+use crate::text_prompt;
 use android_activity::AndroidApp;
 use frenchetv_core::last_channel;
 use frenchetv_core::{
@@ -623,6 +624,22 @@ impl eframe::App for App {
                         // password again when it succeeds.
                         self.pending_credentials = None;
                         crate::credentials::clear_login(&self.android_app);
+                    }
+                    SetupAction::EditText {
+                        title,
+                        value,
+                        secret,
+                    } => {
+                        if !text_prompt::open(&self.android_app, title, &value, secret) {
+                            setup.finish_edit(None);
+                        }
+                    }
+                    SetupAction::None if setup.is_editing() => {
+                        match text_prompt::poll(&self.android_app) {
+                            text_prompt::Poll::Open => {}
+                            text_prompt::Poll::Closed(text) => setup.finish_edit(Some(text)),
+                            text_prompt::Poll::Failed => setup.finish_edit(None),
+                        }
                     }
                     SetupAction::None => {}
                 }
