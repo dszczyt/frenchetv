@@ -2,6 +2,7 @@
 /// and feed it into the CDM so that `CdmHandle::decrypt` can be called.
 use anyhow::{bail, Context, Result};
 use base64::engine::Engine as _;
+use frenchetv_core::redact;
 use std::sync::{Arc, Mutex};
 
 use super::cdm::CdmHandle;
@@ -81,8 +82,8 @@ pub fn extract_pssh_from_mpd(mpd_text: &str) -> Option<Vec<u8>> {
     }
 
     tracing::warn!(
-        "widevine: no PSSH or default_KID found in MPD (first 500 chars: {})",
-        &mpd_text[..mpd_text.len().min(500)]
+        "widevine: no PSSH or default_KID found in MPD ({} bytes)",
+        mpd_text.len()
     );
     None
 }
@@ -252,7 +253,7 @@ async fn send_challenge(
     challenge: &[u8],
     license_headers: &[(String, String)],
 ) -> Result<Vec<u8>> {
-    tracing::debug!("widevine: POST license to {}", la_url);
+    tracing::debug!("widevine: POST license to {}", redact::url(la_url));
 
     let mut req = client
         .post(la_url)
@@ -263,13 +264,20 @@ async fn send_challenge(
         req = req.header(name.as_str(), value.as_str());
     }
 
-    let resp = req.send().await.context("license POST")?;
+    let resp = req
+        .send()
+        .await
+        .map_err(reqwest::Error::without_url)
+        .context("license POST")?;
 
     // Follow redirect while preserving POST (reqwest converts POST→GET on 302).
     let resp = if resp.status().is_redirection() {
         if let Some(loc) = resp.headers().get(reqwest::header::LOCATION) {
             let redirect_url = loc.to_str().unwrap_or("").to_string();
-            tracing::info!("widevine: license redirect → {}", redirect_url);
+            tracing::info!(
+                "widevine: license redirect → {}",
+                redact::url(&redirect_url)
+            );
             let mut req2 = client
                 .post(&redirect_url)
                 .header("Content-Type", "application/octet-stream")
@@ -277,7 +285,10 @@ async fn send_challenge(
             for (name, value) in license_headers {
                 req2 = req2.header(name.as_str(), value.as_str());
             }
-            req2.send().await.context("license POST (after redirect)")?
+            req2.send()
+                .await
+                .map_err(reqwest::Error::without_url)
+                .context("license POST (after redirect)")?
         } else {
             resp
         }
@@ -287,15 +298,14 @@ async fn send_challenge(
 
     if !resp.status().is_success() {
         let status = resp.status();
-        tracing::debug!("widevine: license HTTP status = {}", status);
-        for (k, v) in resp.headers() {
-            tracing::debug!(
-                "widevine: license error header: {}: {}",
-                k,
-                v.to_str().unwrap_or("?")
-            );
-        }
-        let body = resp.text().await.unwrap_or_default();
+        // Names only: values can be cookies or signed redirect targets.
+        let header_names: Vec<&str> = resp.headers().keys().map(|k| k.as_str()).collect();
+        tracing::debug!(
+            "widevine: license HTTP status = {}, headers = {:?}",
+            status,
+            header_names
+        );
+        let body = redact::body(&resp.text().await.unwrap_or_default());
         tracing::debug!("widevine: license error body = {}", body);
         bail!("license server returned {}: {}", status, body);
     }
@@ -310,6 +320,7 @@ async fn send_challenge(
     let raw = resp
         .bytes()
         .await
+        .map_err(reqwest::Error::without_url)
         .context("license response body")?
         .to_vec();
     tracing::info!(

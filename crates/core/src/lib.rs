@@ -7,6 +7,7 @@ pub mod logo_cache;
 pub mod operator;
 pub mod paths;
 pub mod preview;
+pub mod redact;
 pub mod session;
 pub mod stream;
 

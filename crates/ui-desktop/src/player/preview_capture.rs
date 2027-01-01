@@ -533,11 +533,17 @@ async fn drm_bring_up(stream: &StreamUrl) -> Result<crate::drm::DrmProxy, Captur
     for (name, value) in &stream.headers {
         request = request.header(name.as_str(), value.as_str());
     }
-    let response = request.send().await.map_err(|e| err("MPD fetch", &e))?;
+    let response = request
+        .send()
+        .await
+        .map_err(|e| err("MPD fetch", &e.without_url()))?;
     // Read before consuming the body: reqwest follows redirects, and segment
     // paths resolve against wherever the manifest actually came from.
     let final_mpd_url = response.url().to_string();
-    let mpd_text = response.text().await.map_err(|e| err("MPD read", &e))?;
+    let mpd_text = response
+        .text()
+        .await
+        .map_err(|e| err("MPD read", &e.without_url()))?;
 
     let pssh = protection
         .pssh
