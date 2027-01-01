@@ -415,12 +415,18 @@ mod tests {
 
     #[test]
     fn a_stream_error_shows_the_operators_explanation_and_nothing_private() {
-        let refused = r#"unexpected response: status 403, body: {"sessionId":"OTV-secret","message":"Information","description":"Cette chaîne ne fait pas partie de votre offre actuelle."}"#;
+        // The real error, not a copy of its text: what is read here is what
+        // `OperatorError` prints.
+        let refused = frenchetv_core::OperatorError::UnexpectedResponse {
+            status: 403,
+            body: r#"{"sessionId":"OTV-secret","message":"Information","description":"Cette chaîne ne fait pas partie\\nde votre offre actuelle."}"#.into(),
+        }
+        .to_string();
         let generic = "Le flux n'a pas pu démarrer.";
         for (err, shown) in [
             (
-                refused,
-                "Cette chaîne ne fait pas partie de votre offre actuelle.",
+                refused.as_str(),
+                "Cette chaîne ne fait pas partie\nde votre offre actuelle.",
             ),
             (
                 "MPD fetch failed: error sending request for url (https://cdn.example/secret/a.mpd)",

@@ -102,7 +102,8 @@ pub fn save_session(operator: &str, username: &str, token: &str) {
     let mut map = load_map();
     map.insert(account_key(operator, username), token.to_string());
     save_map(&map);
-    tracing::debug!("session: saved for {}:{}", operator, username);
+    // Never the username in these logs: it is the user's email or phone number.
+    tracing::debug!("session: saved for {}", operator);
 }
 
 /// Load a previously saved session token. Returns `None` if not stored.
@@ -110,7 +111,7 @@ pub fn load_session(operator: &str, username: &str) -> Option<String> {
     let map = load_map();
     let token = map.get(&account_key(operator, username)).cloned();
     if token.is_some() {
-        tracing::debug!("session: loaded for {}:{}", operator, username);
+        tracing::debug!("session: loaded for {}", operator);
     }
     token
 }
@@ -120,7 +121,7 @@ pub fn clear_session(operator: &str, username: &str) {
     let mut map = load_map();
     if map.remove(&account_key(operator, username)).is_some() {
         save_map(&map);
-        tracing::debug!("session: cleared for {}:{}", operator, username);
+        tracing::debug!("session: cleared for {}", operator);
     }
 }
 

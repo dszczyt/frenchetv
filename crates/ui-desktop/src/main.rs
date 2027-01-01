@@ -11,7 +11,9 @@ pub(crate) mod widgets;
 
 fn main() -> Result<()> {
     tracing_subscriber::fmt()
-        .with_env_filter(EnvFilter::from_default_env())
+        // At debug level `cookie_store` prints the value of every cookie that is
+        // not marked `Secure`, so `RUST_LOG=debug` must not reach it.
+        .with_env_filter(EnvFilter::from_default_env().add_directive("cookie_store=warn".parse()?))
         .init();
 
     let options = eframe::NativeOptions {

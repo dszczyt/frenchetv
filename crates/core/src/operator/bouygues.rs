@@ -478,7 +478,14 @@ impl BouyguesOperator {
                 let contact = Self::extract_otp_contact(&html).ok_or_else(|| {
                     OperatorError::AuthFailed("OTP contact (tel/email) not found on page".into())
                 })?;
-                tracing::info!("Bouygues: selecting OTP contact {:?}", contact);
+                tracing::info!(
+                    "Bouygues: selecting OTP contact ({})",
+                    if contact.contains('@') {
+                        "email"
+                    } else {
+                        "phone"
+                    }
+                );
 
                 let values = Self::parse_hidden_inputs(&html);
                 let mut form: Vec<(String, String)> = vec![("maskedValue".into(), contact)];
@@ -706,7 +713,10 @@ impl Operator for BouyguesOperator {
                 return Ok(parse_m3u(FALLBACK_M3U));
             }
             Err(e) => {
-                tracing::warn!("Bouygues: lineup network error: {} — using M3U fallback", e);
+                tracing::warn!(
+                    "Bouygues: lineup network error: {} — using M3U fallback",
+                    e.without_url()
+                );
                 return Ok(parse_m3u(FALLBACK_M3U));
             }
         };
@@ -740,9 +750,12 @@ impl Operator for BouyguesOperator {
         // which the UI treats as "session expired" and would log the user out.
         Err(OperatorError::UnexpectedResponse {
             status: 501,
-            body: "La lecture en direct Bouygues n'est pas disponible \
-                   (protection DRM/PFS non supportée)."
-                .into(),
+            // Same shape as an operator's refusal: errors print nothing else of a body.
+            body: json!({
+                "description": "La lecture en direct Bouygues n'est pas disponible \
+                                (protection DRM/PFS non supportée)."
+            })
+            .to_string(),
         })
     }
 

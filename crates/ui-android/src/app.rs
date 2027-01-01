@@ -443,11 +443,8 @@ impl App {
             }
         };
         self.pending_channel = Some(channel.clone());
-        log::info!(
-            "resolve_stream: starting for channel '{}' (id={})",
-            channel.name,
-            channel.id
-        );
+        // Not the id: for Orange it is a piece of the stream URL path.
+        log::info!("resolve_stream: starting for channel '{}'", channel.name);
         self.rt.spawn(async move {
             let result = {
                 let op = op.lock().await;
@@ -455,7 +452,10 @@ impl App {
             };
             match result {
                 Ok(stream) => {
-                    log::info!("resolve_stream: ok -> {}", stream.url);
+                    log::info!(
+                        "resolve_stream: ok -> {}",
+                        frenchetv_core::redact::url(stream.url.as_str())
+                    );
                     let _ = tx.send(AsyncMsg::StreamOk {
                         stream,
                         channel_id: channel.id,
