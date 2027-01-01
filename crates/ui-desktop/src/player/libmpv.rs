@@ -702,6 +702,32 @@ impl ActiveRenderer {
             Self::Software(r) => r.poll_frame(ctx, width, height),
         }
     }
+
+    /// Forget the last picture, so that it cannot outlive its stream.
+    fn clear(&mut self) {
+        match self {
+            #[cfg(target_os = "linux")]
+            Self::Gl(r) => r.texture = None,
+            Self::Software(r) => r.texture = None,
+        }
+    }
+}
+
+/// Options handed to ffmpeg's demuxer for `url`.
+///
+/// `noparse` keeps a DASH stream stoppable. Once mpv cancels a read, ffmpeg's
+/// dash demuxer (seen with 9.1) answers "success" with an empty packet, and
+/// `av_read_frame` asks its parser for more, forever: mpv never gets its demux
+/// thread back, so the next channel never opens and closing the app hangs.
+/// Only for DASH, whose fMP4 packets are already whole; MPEG-TS and HLS lose
+/// their keyframe flags without the parser, and do stop when cancelled.
+fn demuxer_options(url: &str) -> &'static str {
+    let path = url.split(['?', '#']).next().unwrap_or(url);
+    if path.to_ascii_lowercase().ends_with(".mpd") {
+        "multiple_requests=1,fflags=+noparse"
+    } else {
+        "multiple_requests=1"
+    }
 }
 
 // ── LibMpvPlayer ──────────────────────────────────────────────────────────────
@@ -726,7 +752,20 @@ pub struct LibMpvPlayer {
     /// `render_frame gap` warnings against `segment repeat`/duplicate-fetch
     /// timestamps in the same `debug.log`.
     last_render_at: Option<std::time::Instant>,
+    /// The last stream handed to mpv was DASH — see `DASH_STOP_GRACE_SECS`.
+    dash: bool,
 }
+
+/// How long a stopped DASH demuxer gets to finish its current read before mpv
+/// interrupts it. mpv's default is 0.1 s.
+///
+/// ffmpeg's `dash_read_packet` (9.1) answers an interrupt that arrives between
+/// two reads with success and an empty packet, and `av_read_frame` then loops on
+/// it forever. mpv waits for that thread, so the next channel never loads, and
+/// destroying the player freezes the UI. Letting the read end avoids the
+/// interrupt. It ends at once when the stream came through the DRM proxy: the
+/// caller drops the proxy first, which closes its connections.
+const DASH_STOP_GRACE_SECS: f64 = 5.0;
 
 impl LibMpvPlayer {
     /// Creates the player and probes the best render backend.
@@ -806,6 +845,7 @@ impl LibMpvPlayer {
             has_cdm_support,
             last_time_pos: f64::NAN,
             last_render_at: None,
+            dash: false,
         }
     }
 
@@ -817,7 +857,13 @@ impl LibMpvPlayer {
         extra_headers: &[(String, String)],
     ) {
         // Stop any current playback first.
-        let _ = self.mpv.command("stop", &[]);
+        self.stop();
+        self.dash = url.contains(".mpd");
+        // Operators' DASH subtitles are TTML, which mpv cannot decode. On a live
+        // channel without a video track, selecting them anyway makes mpv seek
+        // back to where they start, and ffmpeg never returned from that seek.
+        let sid = if self.dash { "no" } else { "auto" };
+        let _ = self.mpv.set_property("sid", sid);
 
         // Clear header list, then rebuild.
         let _ = self
@@ -871,7 +917,7 @@ impl LibMpvPlayer {
         // connection to the proxy across requests.
         let _ = self
             .mpv
-            .set_property("demuxer-lavf-o", "multiple_requests=1");
+            .set_property("demuxer-lavf-o", demuxer_options(url));
         // Do NOT set demuxer-lavf-analyzeduration: the default (0 for live streams)
         // is correct. Setting it to 1 caused lavf to read 1 s of live DASH audio
         // during codec probing then "rewind" — replaying that 1 s from its buffer,
@@ -925,7 +971,20 @@ impl LibMpvPlayer {
 
     /// Stop playback.
     pub fn stop(&mut self) {
+        let grace = if self.dash { DASH_STOP_GRACE_SECS } else { 0.1 };
+        let _ = self.mpv.set_property("demuxer-termination-timeout", grace);
         let _ = self.mpv.command("stop", &[]);
+        self.renderer.clear();
+    }
+
+    /// True once the stream plays and turns out to have no video track, as
+    /// opposed to one whose first picture is still to come.
+    pub fn is_audio_only(&self) -> bool {
+        self.mpv.get_property::<f64>("time-pos").is_ok()
+            && self
+                .mpv
+                .get_property::<i64>("current-tracks/video/id")
+                .is_err()
     }
 
     /// Called every egui frame from `PlayerScreen::show()`.
@@ -992,5 +1051,29 @@ impl LibMpvPlayer {
             .get_property::<bool>("core-idle")
             .map(|idle| !idle)
             .unwrap_or(false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_dash_streams_are_read_without_a_parser() {
+        for (url, without_parser) in [
+            ("http://127.0.0.1:42775/manifest.mpd", true),
+            ("https://cdn.example/live/index.mpd?device=pc&delay=0", true),
+            ("https://cdn.example/live/INDEX.MPD", true),
+            ("https://cdn.example/live/index.m3u8", false),
+            ("https://cdn.example/live/index.m3u8?from=index.mpd", false),
+            ("http://192.168.1.254/stream.ts", false),
+            ("rtsp://mafreebox.freebox.fr/fbxtv_pub/stream?id=1", false),
+        ] {
+            assert_eq!(
+                demuxer_options(url).contains("noparse"),
+                without_parser,
+                "{url}"
+            );
+        }
     }
 }

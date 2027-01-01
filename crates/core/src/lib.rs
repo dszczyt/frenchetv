@@ -2,6 +2,7 @@ pub mod channel;
 pub mod config;
 pub mod epg;
 pub mod error;
+pub mod last_channel;
 pub mod logo_cache;
 pub mod operator;
 pub mod paths;

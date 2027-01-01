@@ -2,6 +2,7 @@ use crate::screens::player::PlayerAction;
 use crate::screens::setup::{AuthMethod, SavedLogin, SetupAction};
 use crate::screens::{PlayerScreen, SetupScreen};
 use android_activity::AndroidApp;
+use frenchetv_core::last_channel;
 use frenchetv_core::{
     AuthPhase, Channel, Config, OperatorError, OperatorKind, OperatorRegistry, StreamUrl,
 };
@@ -31,6 +32,7 @@ enum AsyncMsg {
     ChannelsErr(String),
     StreamOk {
         stream: StreamUrl,
+        channel_id: String,
     },
     StreamErr(String),
     /// A 401/403 was received — session is invalid, must re-authenticate.
@@ -120,6 +122,13 @@ pub struct App {
     rx: mpsc::Receiver<AsyncMsg>,
     rt: tokio::runtime::Runtime,
     egui_ctx: egui::Context,
+    /// Kept here, not only in the guide: the schedule arrives once, and may
+    /// land while a channel plays and there is no guide to receive it.
+    epg: frenchetv_core::EpgData,
+    /// Reopen the last channel when the first channel list arrives. Once per
+    /// launch: an operator can answer a channel it refuses with "invalid
+    /// session", and reopening it after each login would never end.
+    reopen_last_channel: bool,
 }
 
 impl App {
@@ -161,6 +170,8 @@ impl App {
             rx,
             rt,
             egui_ctx: cc.egui_ctx.clone(),
+            epg: frenchetv_core::EpgData::default(),
+            reopen_last_channel: true,
         };
 
         // Attempt session restore from saved credentials.
@@ -181,7 +192,9 @@ impl App {
     }
 
     fn make_guide(&self, channels: Vec<Channel>) -> Box<GuideScreen> {
-        Box::new(GuideScreen::new(channels, Arc::clone(&self.logos)))
+        let mut guide = Box::new(GuideScreen::new(channels, Arc::clone(&self.logos)));
+        guide.set_epg(self.epg.clone());
+        guide
     }
 
     /// Load the schedule in the background.
@@ -201,9 +214,7 @@ impl App {
                 .build()
                 .unwrap_or_default();
             let provider = frenchetv_core::EpgProvider::new(client, feed_url, ttl);
-            let op = operator.lock().await;
-            let fetched = provider.fetch(op.as_ref(), &channels, 24).await;
-            drop(op);
+            let fetched = provider.fetch(&operator, &channels, 24).await;
             if !fetched.data.is_empty() {
                 let _ = tx.send(AsyncMsg::EpgOk(Box::new(fetched.data)));
                 ctx.request_repaint();
@@ -444,7 +455,10 @@ impl App {
             match result {
                 Ok(stream) => {
                     log::info!("resolve_stream: ok -> {}", stream.url);
-                    let _ = tx.send(AsyncMsg::StreamOk { stream });
+                    let _ = tx.send(AsyncMsg::StreamOk {
+                        stream,
+                        channel_id: channel.id,
+                    });
                 }
                 Err(OperatorError::InvalidCredentials) => {
                     log::warn!("resolve_stream: 401/403 -> SessionExpired");
@@ -512,22 +526,35 @@ impl App {
                     if let Some(login) = self.pending_credentials.take() {
                         crate::credentials::save_login(&self.android_app, &login);
                     }
+                    let last = std::mem::take(&mut self.reopen_last_channel)
+                        .then(|| last_channel::load(&kind_str))
+                        .flatten();
                     self.current_session = Some((kind_str, username));
                     self.start_fetch_logos(channels.clone());
                     self.start_fetch_epg(operator.clone(), channels.clone());
                     self.channels = channels.clone();
                     self.current_operator = Some(operator);
-                    self.screen = Screen::Guide(self.make_guide(channels));
+                    let mut guide = self.make_guide(channels);
+                    let reopen = last.and_then(|id| guide.focus_channel(&id));
+                    self.screen = Screen::Guide(guide);
+                    if let Some(channel) = reopen {
+                        self.start_resolve_stream(channel);
+                    }
                 }
                 AsyncMsg::ChannelsErr(err) => {
                     if let Screen::Setup(s) = &mut self.screen {
                         s.set_error(format!("Erreur chargement chaînes : {}", err));
                     }
                 }
-                AsyncMsg::StreamOk { stream } => {
+                AsyncMsg::StreamOk { stream, channel_id } => {
                     // On Android, pass directly to ExoPlayer (handles DRM natively).
-                    if let Some(channel) = self.pending_channel.take() {
+                    // Another channel may have been picked while the last one
+                    // was being reopened: only the latest request plays.
+                    if let Some(channel) = self.pending_channel.take_if(|c| c.id == channel_id) {
                         crate::player::exoplayer::launch_player(&self.android_app, &stream);
+                        if let Some((kind_str, _)) = &self.current_session {
+                            last_channel::save(kind_str, &channel.id);
+                        }
                         self.screen = Screen::Player(PlayerScreen::new(channel));
                     }
                 }
@@ -537,8 +564,9 @@ impl App {
                     self.screen = Screen::Guide(self.make_guide(channels));
                 }
                 AsyncMsg::EpgOk(data) => {
+                    self.epg = *data;
                     if let Screen::Guide(guide) = &mut self.screen {
-                        guide.set_epg(*data);
+                        guide.set_epg(self.epg.clone());
                     }
                 }
                 AsyncMsg::SessionExpired => {

@@ -4,6 +4,7 @@ use crate::screens::otp::OtpAction;
 use crate::screens::player::PlayerAction;
 use crate::screens::setup::SetupAction;
 use crate::screens::{OtpScreen, PlayerScreen, PushWaitScreen, RestoringScreen, SetupScreen};
+use frenchetv_core::last_channel;
 use frenchetv_core::preview::{Scheduler, SchedulerConfig};
 use frenchetv_core::session as keyring_session;
 use frenchetv_core::{
@@ -39,18 +40,20 @@ enum AsyncMsg {
     ChannelsErr(String),
     StreamOk {
         stream: StreamUrl,
-        /// `Some` when this was resolved for the guide's live row, carrying the
-        /// generation it was requested at. `None` targets the fullscreen player.
-        live_gen: Option<u64>,
+        /// `App::stream_generation` when this stream was asked for.
+        generation: u64,
     },
-    StreamErr(String),
+    /// The stream could not be resolved, or its DRM proxy could not start.
+    StreamErr {
+        err: String,
+        generation: u64,
+    },
     /// DRM proxy started; pass proxy_mpd_url to mpv instead of the real stream URL.
     DrmProxyReady {
         proxy_mpd_url: String,
         proxy: Box<DrmProxy>,
-        live_gen: Option<u64>,
+        generation: u64,
     },
-    DrmProxyErr(String),
     /// A 401/403 was received after login — session is invalid, must re-authenticate.
     SessionExpired,
     /// Background Widevine CDM download finished.
@@ -75,6 +78,10 @@ enum Screen {
 
 pub struct App {
     force_software_renderer: bool,
+    /// Keep the DRM proxy alive while playback is active (Drop closes it).
+    /// Declared before the players, so that quitting closes it first: see
+    /// `DASH_STOP_GRACE_SECS`.
+    _drm_proxy: Option<Box<DrmProxy>>,
     screen: Screen,
     channels: Vec<Channel>,
     current_operator: Option<SharedOperator>,
@@ -103,10 +110,11 @@ pub struct App {
     /// Set by the guide when a channel is chosen; acted on after the screen
     /// match, which is the only place the old screen can be moved out.
     pending_play: Option<(Box<Channel>, Option<egui::Rect>)>,
-    /// Bumped on every live-row switch. A stream resolved for a row the cursor
-    /// has since left must not be loaded — otherwise walking the list plays
-    /// whichever channel's licence exchange happened to finish last.
-    live_generation: u64,
+    /// Bumped on every stream request, and on entering or leaving fullscreen. A
+    /// stream resolved for a channel the user has since left must not be loaded —
+    /// otherwise walking the list, or zapping, plays whichever channel's licence
+    /// exchange happened to finish last.
+    stream_generation: u64,
     /// Focus must hold still before a stream is started. Without it, running
     /// the D-pad down the list would start and abandon a stream per row.
     focus_since: Option<(String, std::time::Instant)>,
@@ -116,10 +124,14 @@ pub struct App {
     rx: mpsc::Receiver<AsyncMsg>,
     rt: tokio::runtime::Runtime,
     egui_ctx: egui::Context,
-    /// Keep the DRM proxy alive while playback is active (Drop aborts the listener).
-    _drm_proxy: Option<Box<DrmProxy>>,
     /// Channel back to the auth task waiting for the user's one-time code.
     pending_otp: Option<tokio::sync::oneshot::Sender<String>>,
+    /// Reopen the last channel when the first channel list arrives. Once per
+    /// launch: an operator can answer a channel it refuses with "invalid
+    /// session", and reopening it after each login would never end.
+    reopen_last_channel: bool,
+    /// What `last_channel` holds, so it is written on a change and not per frame.
+    saved_channel: Option<String>,
 }
 
 impl App {
@@ -169,7 +181,7 @@ impl App {
             stashed_guide: None,
             pending_play: None,
             epg: frenchetv_core::EpgData::default(),
-            live_generation: 0,
+            stream_generation: 0,
             focus_since: None,
             logo_ttl_hours,
             tx,
@@ -179,6 +191,8 @@ impl App {
             force_software_renderer,
             _drm_proxy: None,
             pending_otp: None,
+            reopen_last_channel: true,
+            saved_channel: None,
         };
 
         if let Some((kind, kind_str, username, token)) = restore {
@@ -408,17 +422,10 @@ impl App {
         });
     }
 
-    fn start_resolve_stream(&self, channel: Channel) {
-        self.resolve_stream_inner(channel, None)
-    }
-
-    /// Resolve for the guide's live row, tagged with the generation it was
-    /// asked for so a superseded result can be discarded.
-    fn start_resolve_stream_for_live(&self, channel: Channel, generation: u64) {
-        self.resolve_stream_inner(channel, Some(generation))
-    }
-
-    fn resolve_stream_inner(&self, channel: Channel, live_gen: Option<u64>) {
+    /// Resolve for the player on screen, superseding any request still in flight.
+    fn start_resolve_stream(&mut self, channel: Channel) {
+        self.stream_generation = self.stream_generation.wrapping_add(1);
+        let generation = self.stream_generation;
         let tx = self.tx.clone();
         let ctx = self.egui_ctx.clone();
         let op = match &self.current_operator {
@@ -441,7 +448,7 @@ impl App {
             match result {
                 Ok(stream) => {
                     tracing::debug!("resolve_stream: ok → {}", stream.url);
-                    let _ = tx.send(AsyncMsg::StreamOk { stream, live_gen });
+                    let _ = tx.send(AsyncMsg::StreamOk { stream, generation });
                 }
                 Err(OperatorError::InvalidCredentials) => {
                     tracing::warn!("resolve_stream: 401/403 → SessionExpired");
@@ -456,7 +463,10 @@ impl App {
                         src = cause.source();
                     }
                     tracing::error!("resolve_stream error: {}", msg);
-                    let _ = tx.send(AsyncMsg::StreamErr(msg));
+                    let _ = tx.send(AsyncMsg::StreamErr {
+                        err: msg,
+                        generation,
+                    });
                 }
             }
             ctx.request_repaint();
@@ -469,7 +479,7 @@ impl App {
     /// 3. Do the license exchange.
     /// 4. Start the local HTTP proxy.
     /// 5. Send `DrmProxyReady` so the player can start mpv against the proxy URL.
-    fn start_drm_proxy(&self, stream: StreamUrl, live_gen: Option<u64>) {
+    fn start_drm_proxy(&self, stream: StreamUrl, generation: u64) {
         use crate::drm::cdm::CdmHandle;
         use crate::drm::{fmp4, license, proxy};
 
@@ -477,14 +487,15 @@ impl App {
         let ctx = self.egui_ctx.clone();
 
         self.rt.spawn(async move {
+            let fail = |err: String| {
+                let _ = tx.send(AsyncMsg::StreamErr { err, generation });
+                ctx.request_repaint();
+            };
+
             let protection = match stream.protection.as_ref() {
                 Some(p) => p.clone(),
                 None => {
-                    let _ = tx.send(AsyncMsg::DrmProxyErr(
-                        "stream has no protection data".into(),
-                    ));
-                    ctx.request_repaint();
-                    return;
+                    return fail("stream has no protection data".into());
                 }
             };
 
@@ -494,15 +505,11 @@ impl App {
             let mut cdm_handle = match CdmHandle::open(&cdm_path_str) {
                 Ok(h) => h,
                 Err(e) => {
-                    let _ = tx.send(AsyncMsg::DrmProxyErr(format!("CDM open failed: {}", e)));
-                    ctx.request_repaint();
-                    return;
+                    return fail(format!("CDM open failed: {}", e));
                 }
             };
             if let Err(e) = cdm_handle.initialize() {
-                let _ = tx.send(AsyncMsg::DrmProxyErr(format!("CDM init failed: {}", e)));
-                ctx.request_repaint();
-                return;
+                return fail(format!("CDM init failed: {}", e));
             }
             let cdm = std::sync::Arc::new(std::sync::Mutex::new(cdm_handle));
 
@@ -519,12 +526,7 @@ impl App {
             {
                 Ok(c) => c,
                 Err(e) => {
-                    let _ = tx.send(AsyncMsg::DrmProxyErr(format!(
-                        "CDN client build failed: {}",
-                        e
-                    )));
-                    ctx.request_repaint();
-                    return;
+                    return fail(format!("CDN client build failed: {}", e));
                 }
             };
 
@@ -535,9 +537,7 @@ impl App {
             let mpd_resp = match req.send().await {
                 Ok(r) => r,
                 Err(e) => {
-                    let _ = tx.send(AsyncMsg::DrmProxyErr(format!("MPD fetch failed: {}", e)));
-                    ctx.request_repaint();
-                    return;
+                    return fail(format!("MPD fetch failed: {}", e));
                 }
             };
             // Log any session cookies the CDN set (they are now in cdn_client's jar).
@@ -560,9 +560,7 @@ impl App {
             let mpd_text = match mpd_resp.text().await {
                 Ok(t) => t,
                 Err(e) => {
-                    let _ = tx.send(AsyncMsg::DrmProxyErr(format!("MPD read failed: {}", e)));
-                    ctx.request_repaint();
-                    return;
+                    return fail(format!("MPD read failed: {}", e));
                 }
             };
 
@@ -637,11 +635,7 @@ impl App {
                 match license::extract_pssh_from_mpd(&mpd_text) {
                     Some(p) => p,
                     None => {
-                        let _ = tx.send(AsyncMsg::DrmProxyErr(
-                            "PSSH not found in init segment or MPD".into(),
-                        ));
-                        ctx.request_repaint();
-                        return;
+                        return fail("PSSH not found in init segment or MPD".into());
                     }
                 }
             };
@@ -655,12 +649,7 @@ impl App {
             )
             .await
             {
-                let _ = tx.send(AsyncMsg::DrmProxyErr(format!(
-                    "License exchange failed: {}",
-                    e
-                )));
-                ctx.request_repaint();
-                return;
+                return fail(format!("License exchange failed: {}", e));
             }
 
             // --- 4. Start proxy (pass the same cdn_client so its cookie jar is reused) ---
@@ -669,10 +658,7 @@ impl App {
                 match proxy::start(cdm, mpd_text, final_mpd_url, cdn_headers, cdn_client).await {
                     Ok(p) => p,
                     Err(e) => {
-                        let _ =
-                            tx.send(AsyncMsg::DrmProxyErr(format!("Proxy start failed: {}", e)));
-                        ctx.request_repaint();
-                        return;
+                        return fail(format!("Proxy start failed: {}", e));
                     }
                 };
 
@@ -680,7 +666,7 @@ impl App {
             let _ = tx.send(AsyncMsg::DrmProxyReady {
                 proxy_mpd_url,
                 proxy: Box::new(drm_proxy),
-                live_gen,
+                generation,
             });
             ctx.request_repaint();
         });
@@ -703,9 +689,7 @@ impl App {
                 .build()
                 .unwrap_or_default();
             let provider = frenchetv_core::EpgProvider::new(client, feed_url, ttl);
-            let op = operator.lock().await;
-            let fetched = provider.fetch(op.as_ref(), &channels, 24).await;
-            drop(op);
+            let fetched = provider.fetch(&operator, &channels, 24).await;
             if !fetched.data.is_empty() {
                 let _ = tx.send(AsyncMsg::EpgOk(Box::new(fetched.data)));
                 ctx.request_repaint();
@@ -713,31 +697,22 @@ impl App {
         });
     }
 
-    /// Start the preview pipeline for the guide.
-    ///
-    /// Created per guide entry rather than held for the app's life: capture
-    /// needs an authenticated operator to resolve streams, and dropping it on
-    /// exit is what abandons any in-flight capture.
-    /// True when this result was resolved for a live row the cursor has since
-    /// left. Walking a channel list otherwise plays whichever licence exchange
-    /// finished last rather than the row being pointed at.
-    fn is_stale_live(&self, live_gen: Option<u64>) -> bool {
-        matches!(live_gen, Some(g) if g != self.live_generation)
+    /// Forget the current stream: ignore what is still resolving, and close the
+    /// DRM proxy. To call before destroying a player (`DASH_STOP_GRACE_SECS`).
+    fn abandon_stream(&mut self) {
+        self._drm_proxy = None;
+        self.stream_generation = self.stream_generation.wrapping_add(1);
     }
 
-    /// Which player a resolved stream belongs to: the guide's live row when it
-    /// was requested for one, otherwise the fullscreen player.
+    /// Which player a current stream result belongs to: the fullscreen one when
+    /// it is on screen, otherwise the guide's live row.
     fn target_player<'a>(
         screen: &'a mut Screen,
         live: &'a mut Option<Box<PlayerScreen>>,
-        live_gen: Option<u64>,
     ) -> Option<&'a mut PlayerScreen> {
-        if live_gen.is_some() {
-            return live.as_deref_mut();
-        }
         match screen {
             Screen::Player(p) => Some(p),
-            _ => None,
+            _ => live.as_deref_mut(),
         }
     }
 
@@ -792,8 +767,7 @@ impl App {
             }
         }
         self.live_channel = Some(channel.id.clone());
-        self.live_generation = self.live_generation.wrapping_add(1);
-        self.start_resolve_stream_for_live(channel, self.live_generation);
+        self.start_resolve_stream(channel);
     }
 
     /// Move to fullscreen playback, keeping the guide for the way back.
@@ -809,30 +783,48 @@ impl App {
 
         // Reuse the stream already running in the row when it is the one being
         // selected: no second resolve, no second licence exchange, and the
-        // picture already on screen simply grows.
+        // picture already on screen simply grows. Only once it is playing: one
+        // still loading, or failed, would sit on screen with nothing coming.
         let promote = self
             .live
             .as_ref()
-            .is_some_and(|p| p.channel_id() == channel.id);
+            .is_some_and(|p| p.channel_id() == channel.id && p.is_playing());
         self.live_channel = None;
-        let player = if promote {
-            let mut player = self.live.take().expect("checked just above");
-            if let Some(rect) = from_rect {
-                player.zoom_from(rect);
+        // Whatever the row still had in flight must not reach the player, nor
+        // replace the DRM proxy fullscreen is about to depend on.
+        self.stream_generation = self.stream_generation.wrapping_add(1);
+        let player = match self.live.take() {
+            Some(mut player) if promote => {
+                if let Some(rect) = from_rect {
+                    player.zoom_from(rect);
+                }
+                player
             }
-            player
-        } else {
-            self.live = None;
-            self.start_resolve_stream(channel.clone());
-            Box::new(PlayerScreen::new(
-                channel,
-                self.egui_ctx.clone(),
-                self.force_software_renderer,
-            ))
+            live => {
+                self.start_resolve_stream(channel.clone());
+                match live {
+                    // Destroying it here would block the UI thread on a stream
+                    // its DRM proxy is still serving.
+                    Some(mut player) => {
+                        player.switch_channel(channel);
+                        player
+                    }
+                    None => Box::new(PlayerScreen::new(
+                        channel,
+                        self.egui_ctx.clone(),
+                        self.force_software_renderer,
+                    )),
+                }
+            }
         };
         self.screen = Screen::Player(player);
     }
 
+    /// Start the preview pipeline for the guide.
+    ///
+    /// Created per guide entry rather than held for the app's life: capture
+    /// needs an authenticated operator to resolve streams, and dropping it on
+    /// exit is what abandons any in-flight capture.
     fn start_previews(&mut self) {
         if let Some(op) = &self.current_operator {
             self.preview_capture = Some(MpvPreviewCapture::new(Arc::clone(op)));
@@ -885,13 +877,21 @@ impl App {
                         }
                         tracing::info!("Session saved for {}:{}", kind_str, username);
                     }
+                    let last = std::mem::take(&mut self.reopen_last_channel)
+                        .then(|| last_channel::load(&kind_str))
+                        .flatten();
                     self.current_session = Some((kind_str, username));
                     self.start_fetch_logos(channels.clone());
                     self.start_fetch_epg(operator.clone(), channels.clone());
                     self.channels = channels.clone();
                     self.current_operator = Some(operator);
-                    self.screen = Screen::Guide(self.make_guide(channels));
-                    self.start_previews();
+                    let mut guide = self.make_guide(channels);
+                    let reopen = last.and_then(|id| guide.focus_channel(&id));
+                    self.screen = Screen::Guide(guide);
+                    match reopen {
+                        Some(channel) => self.enter_fullscreen(channel, None),
+                        None => self.start_previews(),
+                    }
                 }
                 AsyncMsg::ChannelsErr(err) => match &mut self.screen {
                     Screen::Setup(s) => {
@@ -908,49 +908,49 @@ impl App {
                     }
                     _ => {}
                 },
-                AsyncMsg::StreamOk { stream, live_gen } => {
-                    if self.is_stale_live(live_gen) {
-                        continue;
-                    }
+                // Results for a channel the user has since left.
+                AsyncMsg::StreamOk { generation, .. }
+                | AsyncMsg::DrmProxyReady { generation, .. }
+                | AsyncMsg::StreamErr { generation, .. }
+                    if generation != self.stream_generation => {}
+                AsyncMsg::StreamOk { stream, generation } => {
                     if stream.protection.is_some() {
                         // DRM stream — start the proxy pipeline before handing off to mpv.
-                        self.start_drm_proxy(stream, live_gen);
-                    } else if let Some(player) =
-                        Self::target_player(&mut self.screen, &mut self.live, live_gen)
-                    {
-                        player.start_playing(&stream);
+                        self.start_drm_proxy(stream, generation);
+                    } else {
+                        self._drm_proxy = None;
+                        if let Some(player) = Self::target_player(&mut self.screen, &mut self.live)
+                        {
+                            player.start_playing(&stream);
+                        }
                     }
                 }
                 AsyncMsg::DrmProxyReady {
                     proxy_mpd_url,
                     proxy,
-                    live_gen,
+                    ..
                 } => {
-                    if self.is_stale_live(live_gen) {
-                        continue;
-                    }
-                    // Keep proxy alive; give mpv the local URL.
+                    // Keep proxy alive; give mpv the local URL. Replacing the old
+                    // proxy before mpv is told to stop is what lets it stop: see
+                    // `DASH_STOP_GRACE_SECS`.
                     self._drm_proxy = Some(proxy);
-                    if let Some(player) =
-                        Self::target_player(&mut self.screen, &mut self.live, live_gen)
-                    {
+                    if let Some(player) = Self::target_player(&mut self.screen, &mut self.live) {
                         // Build a plain StreamUrl pointing to the proxy.
                         if let Ok(proxy_url) = proxy_mpd_url.parse::<url::Url>() {
                             player.start_playing(&StreamUrl::direct(proxy_url));
                         }
                     }
                 }
-                AsyncMsg::DrmProxyErr(err) => {
-                    tracing::error!("DRM proxy error: {}", err);
-                    let channels = self.channels.clone();
-                    self.screen = Screen::Guide(self.make_guide(channels));
-                    self.start_previews();
-                }
-                AsyncMsg::StreamErr(err) => {
-                    tracing::error!("stream resolution failed: {}", err);
-                    let channels = self.channels.clone();
-                    self.screen = Screen::Guide(self.make_guide(channels));
-                    self.start_previews();
+                AsyncMsg::StreamErr { err, .. } => {
+                    tracing::error!("stream failed: {}", err);
+                    // Whatever played before is over: see `DASH_STOP_GRACE_SECS`.
+                    self._drm_proxy = None;
+                    // Never rebuild the guide here: a live row resolves on focus
+                    // alone, so that would throw the cursor back to the first
+                    // row each time it settles on a channel that cannot play.
+                    if let Some(player) = Self::target_player(&mut self.screen, &mut self.live) {
+                        player.set_error(&err);
+                    }
                 }
                 AsyncMsg::EpgOk(data) => {
                     self.epg = *data;
@@ -969,6 +969,9 @@ impl App {
                     }
                     self.current_operator = None;
                     self.channels = Vec::new();
+                    self.abandon_stream();
+                    self.live = None;
+                    self.live_channel = None;
                     let mut s = SetupScreen::new();
                     s.set_error("Session expirée. Veuillez vous reconnecter.".to_string());
                     self.screen = Screen::Setup(s);
@@ -1073,6 +1076,7 @@ impl eframe::App for App {
                     }
                     GuideAction::ChangeProvider => {
                         self.preview_capture = None;
+                        self.abandon_stream();
                         self.live = None;
                         self.live_channel = None;
                         self.current_operator = None;
@@ -1085,9 +1089,16 @@ impl eframe::App for App {
             Screen::Player(player) => {
                 let channels = self.channels.clone();
                 let current_id = player.channel.id.clone();
+                // Only once it plays: a channel that fails is not one to reopen.
+                if player.is_playing() && self.saved_channel.as_ref() != Some(&current_id) {
+                    if let Some((kind_str, _)) = &self.current_session {
+                        last_channel::save(kind_str, &current_id);
+                    }
+                    self.saved_channel = Some(current_id.clone());
+                }
                 match player.show(ctx) {
                     PlayerAction::Back => {
-                        self._drm_proxy = None;
+                        self.abandon_stream();
                         // Put the guide back as it was — schedule, previews,
                         // scroll position and focused row intact.
                         self.screen = match self.stashed_guide.take() {
@@ -1099,6 +1110,7 @@ impl eframe::App for App {
                     PlayerAction::NextChannel => {
                         if let Some(idx) = channels.iter().position(|c| c.id == current_id) {
                             let next = channels[(idx + 1) % channels.len()].clone();
+                            player.switch_channel(next.clone());
                             self.start_resolve_stream(next);
                         }
                     }
@@ -1110,6 +1122,7 @@ impl eframe::App for App {
                                 } else {
                                     idx - 1
                                 };
+                                player.switch_channel(channels[prev].clone());
                                 self.start_resolve_stream(channels[prev].clone());
                             }
                         }
