@@ -1295,6 +1295,34 @@ mod tests {
         );
     }
 
+    /// The error of restoring a saved session against `homepage`.
+    async fn restore_error(homepage: &str) -> OperatorError {
+        OrangeOperator::new_with_bases(homepage, homepage, homepage, homepage)
+            .restore_session("saved_wassup")
+            .await
+            .unwrap_err()
+    }
+
+    #[tokio::test]
+    async fn saved_session_is_only_dropped_when_orange_answers_without_accepting_it() {
+        for (status, kept) in [(401, false), (403, false), (200, false), (503, true)] {
+            let mock = MockServer::start().await;
+            Mock::given(method("GET"))
+                .respond_with(ResponseTemplate::new(status).set_body_string("<html></html>"))
+                .mount(&mock)
+                .await;
+            let err = restore_error(&format!("{}/", mock.uri())).await;
+            assert_eq!(err.keeps_session(), kept, "HTTP {status}: {err}");
+        }
+    }
+
+    #[tokio::test]
+    async fn saved_session_survives_a_launch_without_network() {
+        // Port 1 on loopback: nothing listens there, the connection is refused.
+        let err = restore_error("http://127.0.0.1:1/").await;
+        assert!(err.keeps_session(), "{err}");
+    }
+
     // ---------------------------------------------------------------------------
     // Test 3 — begin_auth detects push nextStep
     // ---------------------------------------------------------------------------

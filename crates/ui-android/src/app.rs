@@ -288,7 +288,11 @@ impl App {
             let mut op = OperatorRegistry::build(&kind);
             if let Err(e) = op.restore_session(&token).await {
                 log::info!("Session restore failed ({}); showing setup screen", e);
-                crate::credentials::clear_session(&android_app, &kind_str, &username);
+                if e.keeps_session() {
+                    let _ = tx.send(AsyncMsg::ChannelsErr(e.to_string()));
+                } else {
+                    crate::credentials::clear_session(&android_app, &kind_str, &username);
+                }
                 ctx.request_repaint();
                 return;
             }

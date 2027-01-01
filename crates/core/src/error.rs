@@ -20,6 +20,15 @@ pub enum OperatorError {
     ParseChannels(String),
 }
 
+impl OperatorError {
+    /// Whether a saved session that failed to restore with this error must be
+    /// kept: the operator was not reached, or was out of order, so it never
+    /// judged the session.
+    pub fn keeps_session(&self) -> bool {
+        matches!(self, Self::Network(_) | Self::UnexpectedResponse { .. })
+    }
+}
+
 #[derive(Debug, Error)]
 pub enum StreamError {
     #[error("stream resolution failed: {0}")]
