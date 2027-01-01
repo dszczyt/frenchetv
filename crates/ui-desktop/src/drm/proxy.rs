@@ -401,6 +401,70 @@ async fn dispatch(
     )
 }
 
+/// How long the CDN may send nothing before a download is started over. mpv
+/// holds about 5 s of video: waiting out the client's own 30 s timeout froze the
+/// picture for 25 s (TF1, 2027-01-01).
+const CDN_STALL: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// A CDN response, body included.
+struct Download {
+    status: reqwest::StatusCode,
+    headers: reqwest::header::HeaderMap,
+    url: url::Url,
+    body: Vec<u8>,
+}
+
+/// Downloads from the CDN, starting over on a new connection when it goes silent
+/// for `stall` or fails. A slow download that keeps moving is left alone. The
+/// last attempt has only the client's own timeout, so a CDN that is slow to
+/// answer every time still works.
+async fn download(req: reqwest::RequestBuilder, stall: std::time::Duration) -> Result<Download> {
+    const RETRIES: u32 = 2;
+    for attempt in 1..=RETRIES {
+        let req = req.try_clone().context("request cannot be repeated")?;
+        match download_once(req, Some(stall)).await {
+            Ok(done) => return Ok(done),
+            Err(e) => tracing::warn!("DRM proxy: download failed ({e:#}), retry {attempt}"),
+        }
+    }
+    download_once(req, None).await
+}
+
+async fn download_once(
+    req: reqwest::RequestBuilder,
+    stall: Option<std::time::Duration>,
+) -> Result<Download> {
+    // `without_url`: CDN URLs are signed, and these errors are logged.
+    let mut resp = or_stall(stall, req.send())
+        .await?
+        .map_err(reqwest::Error::without_url)?;
+    let mut body = Vec::new();
+    while let Some(chunk) = or_stall(stall, resp.chunk())
+        .await?
+        .map_err(reqwest::Error::without_url)?
+    {
+        body.extend_from_slice(&chunk);
+    }
+    Ok(Download {
+        status: resp.status(),
+        headers: resp.headers().clone(),
+        url: resp.url().clone(),
+        body,
+    })
+}
+
+async fn or_stall<F: std::future::Future>(
+    stall: Option<std::time::Duration>,
+    step: F,
+) -> Result<F::Output> {
+    match stall {
+        Some(stall) => tokio::time::timeout(stall, step)
+            .await
+            .context("the CDN stopped sending"),
+        None => Ok(step.await),
+    }
+}
+
 /// CDN path for a `/cdnnum/` request, once its segment is due.
 async fn resolve_number_route(rest: &str, state: &Arc<ProxyState>) -> Option<String> {
     let (_, delay) = number_route_to_cdn_path(rest, &state.number_mappings)?;
@@ -438,34 +502,27 @@ async fn fetch_live_mpd(state: &Arc<ProxyState>) -> String {
     for (name, value) in &state.cdn_headers {
         req = req.header(name.as_str(), value.as_str());
     }
-    let fresh = match req.send().await {
-        Ok(resp) if resp.status().is_success() => {
-            let final_url = resp.url().to_string();
-            match resp.text().await {
-                Ok(text) => {
-                    tracing::debug!(
-                        "DRM proxy: refreshed live MPD ({} bytes, url={})",
-                        text.len(),
-                        &final_url[..final_url.len().min(120)]
-                    );
-                    let (rewritten, hosts) =
-                        rewrite_mpd(&text, &final_url, state.proxy_port, &state.number_mappings);
-                    // Rebuild (not merge) the allowlist from what this manifest actually
-                    // references — see `allowed_hosts` field doc for why this must be a
-                    // set, and why it's rebuilt rather than seeded once.
-                    *state.allowed_hosts.lock().unwrap() = hosts;
-                    rewritten
-                }
-                Err(e) => {
-                    tracing::warn!("DRM proxy: MPD body read failed ({}), using fallback", e);
-                    state.mpd_fallback.clone()
-                }
-            }
+    let fresh = match download(req, CDN_STALL).await {
+        Ok(resp) if resp.status.is_success() => {
+            let final_url = resp.url.to_string();
+            let text = String::from_utf8_lossy(&resp.body);
+            tracing::debug!(
+                "DRM proxy: refreshed live MPD ({} bytes, url={})",
+                text.len(),
+                &final_url[..final_url.len().min(120)]
+            );
+            let (rewritten, hosts) =
+                rewrite_mpd(&text, &final_url, state.proxy_port, &state.number_mappings);
+            // Rebuild (not merge) the allowlist from what this manifest actually
+            // references — see `allowed_hosts` field doc for why this must be a
+            // set, and why it's rebuilt rather than seeded once.
+            *state.allowed_hosts.lock().unwrap() = hosts;
+            rewritten
         }
         Ok(resp) => {
             tracing::warn!(
                 "DRM proxy: MPD refresh returned {} — using fallback",
-                resp.status()
+                resp.status
             );
             state.mpd_fallback.clone()
         }
@@ -506,21 +563,22 @@ async fn fetch_and_decrypt(cdn_path: &str, state: &Arc<ProxyState>) -> Result<Ve
     for (name, value) in &state.cdn_headers {
         req = req.header(name.as_str(), value.as_str());
     }
-    let resp = req.send().await.context("CDN fetch")?;
-    if !resp.status().is_success() {
-        let status = resp.status();
-        for (k, v) in resp.headers() {
+    let resp = download(req, CDN_STALL).await.context("CDN fetch")?;
+    if !resp.status.is_success() {
+        for (k, v) in &resp.headers {
             tracing::info!(
                 "DRM proxy CDN error header: {}: {}",
                 k,
                 v.to_str().unwrap_or("?")
             );
         }
-        let body = resp.text().await.unwrap_or_default();
-        tracing::info!("DRM proxy CDN error body: {}", &body[..body.len().min(500)]);
-        bail!("CDN returned {}", status);
+        tracing::info!(
+            "DRM proxy CDN error body: {}",
+            String::from_utf8_lossy(&resp.body[..resp.body.len().min(500)])
+        );
+        bail!("CDN returned {}", resp.status);
     }
-    let data = resp.bytes().await.context("CDN body")?;
+    let data = resp.body;
 
     // Detect whether this is an init segment or media segment by checking for moof.
     let is_media = fmp4::find_box(&data, b"moof").is_some();
@@ -1529,17 +1587,17 @@ async fn fetch_and_store_init(init_url: &str, state: &Arc<ProxyState>) -> Result
     for (name, value) in &state.cdn_headers {
         req = req.header(name.as_str(), value.as_str());
     }
-    let resp = req.send().await.context("init segment CDN fetch")?;
-    if !resp.status().is_success() {
-        let status = resp.status();
-        let body = resp.text().await.unwrap_or_default();
+    let resp = download(req, CDN_STALL)
+        .await
+        .context("init segment CDN fetch")?;
+    if !resp.status.is_success() {
         bail!(
             "init segment CDN returned {} (body: {})",
-            status,
-            &body[..body.len().min(200)]
+            resp.status,
+            String::from_utf8_lossy(&resp.body[..resp.body.len().min(200)])
         );
     }
-    let data = resp.bytes().await.context("init segment CDN body")?;
+    let data = resp.body;
     match fmp4::parse_init_segment(&data, state.mpd_scheme) {
         Ok(Some(info)) => {
             tracing::info!(
@@ -1621,6 +1679,66 @@ mod tests {
         .await
         .expect("connection still open after the proxy was dropped");
         assert!(matches!(read, Ok(0) | Err(_)));
+    }
+
+    /// Serves one canned answer per connection: the bytes to send, and whether
+    /// to close afterwards or go silent with the connection open.
+    async fn canned_cdn(answers: Vec<(&'static str, bool)>) -> String {
+        use tokio::io::AsyncReadExt;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/segment", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let mut silent = Vec::new();
+            for (answer, close) in answers {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let _ = stream.read(&mut [0u8; 1024]).await;
+                stream.write_all(answer.as_bytes()).await.unwrap();
+                if !close {
+                    silent.push(stream);
+                }
+            }
+            std::future::pending::<()>().await;
+        });
+        url
+    }
+
+    /// One download left hanging by the CDN froze the picture until the client's
+    /// 30 s timeout, with only about 5 s of video in hand.
+    #[tokio::test]
+    async fn a_download_the_cdn_stops_sending_is_started_over() {
+        const WHOLE: &str = "HTTP/1.1 200 OK\r\nContent-Length: 7\r\n\r\nsegment";
+        const CUT: &str = "HTTP/1.1 200 OK\r\nContent-Length: 7\r\n\r\nseg";
+        for (case, first) in [
+            ("silent before answering", ("", false)),
+            ("silent halfway", (CUT, false)),
+            ("closed halfway", (CUT, true)),
+        ] {
+            let url = canned_cdn(vec![first, (WHOLE, true)]).await;
+            let got = tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                download(
+                    reqwest::Client::new().get(&url),
+                    std::time::Duration::from_millis(200),
+                ),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("{case}: never started over"))
+            .unwrap_or_else(|e| panic!("{case}: {e:#}"));
+            assert_eq!(got.body, b"segment", "{case}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refused_download_is_reported_without_asking_again() {
+        let refused = "HTTP/1.1 403 Forbidden\r\nContent-Length: 2\r\n\r\nno";
+        let served = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+        let url = canned_cdn(vec![(refused, true), (served, true)]).await;
+        let got = download(reqwest::Client::new().get(&url), CDN_STALL)
+            .await
+            .unwrap();
+        assert_eq!(got.status, 403);
+        assert_eq!(got.body, b"no");
     }
 
     #[test]
