@@ -9,7 +9,7 @@ use anyhow::{bail, Context, Result};
 ///
 /// The MPD is rewritten so every `https://HOST/...` CDN URL becomes
 /// `/cdn/https/HOST/...` and `ContentProtection` elements are stripped.
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -61,7 +61,8 @@ fn dump_segment_diagnostic(kind: &str, cdn_path: &str, raw: &[u8], rebuilt: &[u8
 
 // ─── Public API ───────────────────────────────────────────────────────────────
 
-/// A running DRM proxy.  Drop to stop (aborts the listener task).
+/// A running DRM proxy.  Drop to stop: closes the listener and every open
+/// connection, so a demuxer still reading from it ends by itself.
 pub struct DrmProxy {
     /// URL to pass to mpv: `http://127.0.0.1:PORT/manifest.mpd`
     pub mpd_url: String,
@@ -161,24 +162,14 @@ pub async fn start(
         number_mappings,
     });
 
-    let task = tokio::spawn(async move {
-        loop {
-            match listener.accept().await {
-                Ok((stream, _)) => {
-                    let s = Arc::clone(&state);
-                    tokio::spawn(async move {
-                        if let Err(e) = handle_connection(stream, s).await {
-                            tracing::warn!("DRM proxy connection error: {:#}", e);
-                        }
-                    });
-                }
-                Err(e) => {
-                    tracing::error!("DRM proxy accept error: {}", e);
-                    break;
-                }
+    let task = tokio::spawn(serve(listener, move |stream| {
+        let state = Arc::clone(&state);
+        async move {
+            if let Err(e) = handle_connection(stream, state).await {
+                tracing::warn!("DRM proxy connection error: {:#}", e);
             }
         }
-    });
+    }));
 
     let mpd_url = format!("http://127.0.0.1:{}/manifest.mpd", port);
     tracing::info!("DRM proxy started at {}", mpd_url);
@@ -189,6 +180,28 @@ pub async fn start(
 }
 
 // ─── Proxy internals ──────────────────────────────────────────────────────────
+
+/// Accept connections until aborted. The connections belong to this future, so
+/// aborting it closes them too.
+async fn serve<F, Fut>(listener: TcpListener, handle: F)
+where
+    F: Fn(TcpStream) -> Fut,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
+    let mut connections = tokio::task::JoinSet::new();
+    loop {
+        match listener.accept().await {
+            Ok((stream, _)) => {
+                while connections.try_join_next().is_some() {}
+                connections.spawn(handle(stream));
+            }
+            Err(e) => {
+                tracing::error!("DRM proxy accept error: {}", e);
+                break;
+            }
+        }
+    }
+}
 
 struct ProxyState {
     cdm: Arc<Mutex<CdmHandle>>,
@@ -350,20 +363,12 @@ async fn dispatch(
     // decrypt path below as any other segment request. `delay` throttles
     // requests that run ahead of the live edge — see
     // `NumberMapping::resolve_url`.
-    let cdnnum_result = path
-        .strip_prefix("/cdnnum/")
-        .and_then(|rest| number_route_to_cdn_path(rest, &state.number_mappings));
-    if let Some((_, delay)) = &cdnnum_result {
-        if !delay.is_zero() {
-            tokio::time::sleep(*delay).await;
-        }
-    }
-    let cdn_path = cdnnum_result
-        .as_ref()
-        .map(|(p, _)| p.as_str())
-        .or_else(|| path.strip_prefix("/cdn/"));
+    let cdn_path = match path.strip_prefix("/cdnnum/") {
+        Some(rest) => resolve_number_route(rest, state).await,
+        None => path.strip_prefix("/cdn/").map(str::to_owned),
+    };
 
-    if let Some(cdn_path) = cdn_path {
+    if let Some(cdn_path) = cdn_path.as_deref() {
         if let Some(cached) = segment_cache_get(&state.segment_cache, cdn_path) {
             return ("200 OK", "video/mp4", cached);
         }
@@ -394,6 +399,19 @@ async fn dispatch(
         "text/plain",
         Arc::new(b"not found".to_vec()),
     )
+}
+
+/// CDN path for a `/cdnnum/` request, once its segment is due.
+async fn resolve_number_route(rest: &str, state: &Arc<ProxyState>) -> Option<String> {
+    let (_, delay) = number_route_to_cdn_path(rest, &state.number_mappings)?;
+    tokio::time::sleep(delay).await;
+    if !number_is_listed(rest, &state.number_mappings) {
+        // ffmpeg hardly refreshes the manifest while it plays by number, and an
+        // ad break since the last one makes the guessed start time wrong.
+        fetch_live_mpd(state).await;
+    }
+    // Again, as a refresh during the wait may have listed the real start.
+    number_route_to_cdn_path(rest, &state.number_mappings).map(|(path, _)| path)
 }
 
 /// Serve the live MPD, re-fetching from CDN at most once per `MPD_TTL`.
@@ -898,9 +916,11 @@ const REANCHOR_TOLERANCE_SECONDS: u64 = 600;
 /// number ffmpeg actually requests first, assumed to be near the live edge.
 #[derive(Debug, Clone, PartialEq)]
 struct NumberMapping {
-    /// Segment duration in this representation's own `timescale` units.
+    /// Usual segment duration in this representation's own `timescale` units.
     /// Established once from the first manifest that lists this
     /// representation, then held fixed — see `derive_and_rewrite_number_mappings`.
+    /// Only advertised, and used to guess past either end of `starts`: real
+    /// segments around an ad break are shorter or longer.
     duration: u64,
     /// This representation's `SegmentTemplate@timescale` — needed to convert
     /// `REANCHOR_TOLERANCE_SECONDS` into ticks.
@@ -911,19 +931,15 @@ struct NumberMapping {
     media_pattern: String,
     /// Most recent live-edge `$Time$` value from the manifest, refreshed on
     /// every poll (see `build_number_template`) — the reference point used
-    /// to (re-)anchor `epoch_t`.
+    /// to (re-)anchor `first_number`.
     latest_live_t: u64,
-    /// `$Time$` value that corresponds to `$Number$` = 1, for the anchor
-    /// currently in use. `None` until the first `/cdnnum/` request for this
-    /// repid arrives. Signed (`i128`, not `u64`): ffmpeg's own number
-    /// derivation has been observed running ~25.6h *ahead* of the real live
-    /// edge (see the struct doc above), so making the number it actually
-    /// requests map onto `latest_live_t` requires a "segment 1" that
-    /// predates real `$Time$` 0 — that's just internal bookkeeping, never
-    /// sent anywhere; the `$Time$` this produces for the numbers ffmpeg
-    /// really requests always comes out positive (checked in `resolve_url`).
-    epoch_t: Option<i128>,
-    /// Wall-clock instant `epoch_t` was last (re-)established, paired with
+    /// `$Time$` of every segment listed so far, oldest first. Consecutive
+    /// numbers name consecutive entries, whatever each segment's duration.
+    starts: VecDeque<u64>,
+    /// `$Number$` of `starts[0]`. `None` until the first `/cdnnum/` request
+    /// for this repid arrives.
+    first_number: Option<i128>,
+    /// Wall-clock instant `first_number` was last (re-)established, paired with
     /// `anchor_live_t` — used to extrapolate what the live edge should be
     /// *right now* for throttling (see `resolve_url`), without depending on
     /// `latest_live_t` staying fresh. It deliberately doesn't: live-tested,
@@ -938,13 +954,58 @@ struct NumberMapping {
 }
 
 impl NumberMapping {
-    /// `$Time$` value for 1-based segment `number`, given an anchor.
-    fn time_for_number(epoch_t: i128, duration: u64, number: u64) -> i128 {
-        epoch_t + (number.saturating_sub(1) as i128) * (duration as i128)
+    fn new(duration: u64, timescale: u64, media_pattern: String, starts: &[u64]) -> Self {
+        Self {
+            duration,
+            timescale,
+            media_pattern,
+            latest_live_t: starts[0],
+            starts: starts.iter().copied().collect(),
+            first_number: None,
+            anchor_wall_clock: None,
+            anchor_live_t: None,
+        }
+    }
+
+    /// Takes in the segments of a refreshed manifest (`starts` is never empty).
+    fn refresh(&mut self, media_pattern: String, starts: &[u64]) {
+        self.media_pattern = media_pattern;
+        self.latest_live_t = starts[0];
+        // Past the tolerance a number is re-anchored anyway.
+        let keep_from = self
+            .latest_live_t
+            .saturating_sub(REANCHOR_TOLERANCE_SECONDS * self.timescale);
+        if starts.last() < self.starts.front() || self.starts.back() < Some(&keep_from) {
+            // The timeline restarted or jumped: nothing known still exists.
+            self.starts.clear();
+            self.first_number = None;
+        }
+        let last = self.starts.back().copied();
+        self.starts
+            .extend(starts.iter().filter(|t| Some(**t) > last));
+        while self.starts.front().is_some_and(|t| *t < keep_from) {
+            self.starts.pop_front();
+            self.first_number = self.first_number.map(|n| n + 1);
+        }
+    }
+
+    /// `$Time$` of segment `number`, given the number of `starts[0]`: the real
+    /// one when a manifest listed it, otherwise a guess from `duration`.
+    fn time_for_number(&self, first_number: i128, number: u64) -> i128 {
+        let index = number as i128 - first_number;
+        let past_end = index - (self.starts.len() as i128 - 1);
+        let (known, steps) = if index < 0 {
+            (self.starts.front(), index)
+        } else if past_end > 0 {
+            (self.starts.back(), past_end)
+        } else {
+            (self.starts.get(index as usize), 0)
+        };
+        known.map_or(0, |t| *t as i128) + steps * self.duration as i128
     }
 
     /// Resolves `number` to a real CDN URL, lazily (re-)anchoring this
-    /// representation's `epoch_t` first if there is none yet, or if the
+    /// representation's `first_number` first if there is none yet, or if the
     /// existing anchor now implies a `$Time$` implausibly far from the
     /// latest known live edge — e.g. ffmpeg restarting its own number
     /// derivation after a seek/reconnect. The tolerance is wide so normal
@@ -959,41 +1020,35 @@ impl NumberMapping {
     fn resolve_url(&mut self, repid: &str, number: u64) -> Option<(String, std::time::Duration)> {
         let tolerance_ticks = (REANCHOR_TOLERANCE_SECONDS * self.timescale) as i128;
         let live = self.latest_live_t as i128;
-        let needs_anchor = match self.epoch_t {
-            None => true,
-            Some(epoch_t) => {
-                let implied = Self::time_for_number(epoch_t, self.duration, number);
-                (implied - live).abs() > tolerance_ticks
-            }
-        };
-        if needs_anchor {
-            let new_epoch_t = live - (number.saturating_sub(1) as i128) * (self.duration as i128);
-            if self.epoch_t.is_some() {
+        let anchored = self
+            .first_number
+            .filter(|first| (self.time_for_number(*first, number) - live).abs() <= tolerance_ticks);
+        let first_number = anchored.unwrap_or_else(|| {
+            let live_index = self.starts.partition_point(|t| *t < self.latest_live_t);
+            let first = number as i128 - live_index as i128;
+            if self.first_number.is_some() {
                 tracing::warn!(
                     "DRM proxy: re-anchoring $Number$ mapping for {} at number={} \
-                     (latest_live_t={}) -> epoch_t={}",
+                     (latest_live_t={})",
                     repid,
                     number,
-                    self.latest_live_t,
-                    new_epoch_t
+                    self.latest_live_t
                 );
             } else {
                 tracing::info!(
                     "DRM proxy: anchored $Number$ mapping for {} at number={} \
-                     (latest_live_t={}) -> epoch_t={}",
+                     (latest_live_t={})",
                     repid,
                     number,
-                    self.latest_live_t,
-                    new_epoch_t
+                    self.latest_live_t
                 );
             }
-            self.epoch_t = Some(new_epoch_t);
             self.anchor_wall_clock = Some(std::time::Instant::now());
             self.anchor_live_t = Some(self.latest_live_t);
-        }
-        let t: u64 = Self::time_for_number(self.epoch_t.unwrap(), self.duration, number)
-            .try_into()
-            .ok()?;
+            first
+        });
+        self.first_number = Some(first_number);
+        let t: u64 = self.time_for_number(first_number, number).try_into().ok()?;
 
         // What the live edge should be *right now*, extrapolated from wall
         // clock since the anchor — not `self.latest_live_t` directly (see
@@ -1042,9 +1097,8 @@ struct SetScratch {
     /// verbatim in the replacement, since it's re-embedded as XML, not built
     /// into a URL directly.
     init_raw: Option<String>,
-    /// `(t, d)` per `<S>` child seen. A qualifying timeline has exactly one,
-    /// with `t` present — anything else falls back to passthrough.
-    s_entries: Vec<(Option<u64>, u64)>,
+    /// `(t, d, r)` per `<S>` child seen.
+    s_entries: Vec<(Option<u64>, u64, i64)>,
     rep_ids: Vec<String>,
 }
 
@@ -1055,18 +1109,15 @@ struct SetScratch {
 /// above for why.
 ///
 /// `mappings` persists across refreshes: a representation's `duration` is
-/// established once, from the first manifest that lists it, then held
-/// fixed. A later refresh reporting a different `duration` for an
-/// already-known representation — which would happen if a segment's real
-/// duration ever changes mid-stream, e.g. an SCTE-35 ad-break splice — means
-/// the fixed mapping would silently produce the wrong `$Time$` from that
-/// point on, so that representation instead falls back to the original
-/// passthrough `<SegmentTemplate>`/`<SegmentTimeline>` for the rest of the
-/// session. The same fallback applies whenever a set's timeline doesn't look
-/// like a single, uniform-duration run (parse failure, multiple `<S>`
-/// entries, missing attributes) — this function only ever *replaces* text it
-/// has fully understood; anything it can't confidently parse is left
-/// untouched.
+/// established once, from the first manifest that lists it, then held fixed,
+/// while every refresh adds the segments it lists. An ad-break splice, whose
+/// segments have other durations, therefore stays addressed by number. It must:
+/// handed a live `<SegmentTimeline>`, ffmpeg ends up re-requesting one segment
+/// forever, and that loop ignores mpv's `stop`, so no other channel can load.
+///
+/// A set whose timeline can't be listed (parse failure, open-ended repeat,
+/// missing attributes) keeps its original `<SegmentTemplate>` — this function
+/// only ever *replaces* text it has fully understood.
 fn derive_and_rewrite_number_mappings(mpd_abs: &str, mappings: &NumberMappings) -> String {
     use quick_xml::events::{BytesStart, Event};
     use quick_xml::Reader;
@@ -1141,7 +1192,9 @@ fn derive_and_rewrite_number_mappings(mpd_abs: &str, mappings: &NumberMappings) 
             Event::Start(e) | Event::Empty(e) if set.in_scope && e.name().as_ref() == b"S" => {
                 let t = attr_raw(e, b"t").and_then(|s| s.parse().ok());
                 if let Some(d) = attr_raw(e, b"d").and_then(|s| s.parse().ok()) {
-                    set.s_entries.push((t, d));
+                    let r = attr_raw(e, b"r").map_or(Some(0), |s| s.parse().ok());
+                    // An unreadable repeat disqualifies the set, like a negative one.
+                    set.s_entries.push((t, d, r.unwrap_or(-1)));
                 }
             }
             Event::Start(e) | Event::Empty(e)
@@ -1173,6 +1226,31 @@ fn derive_and_rewrite_number_mappings(mpd_abs: &str, mappings: &NumberMappings) 
     out
 }
 
+/// Every segment start a `<SegmentTimeline>` lists, plus its most common
+/// segment duration. `None` for a timeline that can't be listed: empty, no
+/// start time, open-ended or unreasonably long repeats.
+fn expand_timeline(entries: &[(Option<u64>, u64, i64)]) -> Option<(Vec<u64>, u64)> {
+    const MAX_SEGMENTS: u64 = 20_000;
+    let mut starts = Vec::new();
+    let mut counts: HashMap<u64, u64> = HashMap::new();
+    let mut next = None;
+    for &(t, d, r) in entries {
+        let count = u64::try_from(r).ok()?.checked_add(1)?;
+        if d == 0 || count > MAX_SEGMENTS - starts.len() as u64 {
+            return None;
+        }
+        let mut start = t.or(next)?;
+        for _ in 0..count {
+            starts.push(start);
+            start = start.checked_add(d)?;
+        }
+        next = Some(start);
+        *counts.entry(d).or_default() += count;
+    }
+    let (usual, _) = counts.into_iter().max_by_key(|&(d, count)| (count, d))?;
+    Some((starts, usual))
+}
+
 /// Validates one `<AdaptationSet>`'s captured scratch state and, if it fully
 /// qualifies, establishes/validates its `NumberMapping`s and returns the
 /// replacement `<SegmentTemplate>` XML. Returns `None` (leave the original
@@ -1194,56 +1272,21 @@ fn build_number_template(
     if set.rep_ids.is_empty() {
         return None;
     }
-    // Exactly one <S t=.. d=..> — anything else (no entries, multiple runs,
-    // missing t) means this isn't the simple sliding-single-entry shape this
-    // rewrite is designed for.
-    let [(Some(t), d)] = set.s_entries.as_slice() else {
-        return None;
-    };
-    let (t, d) = (*t, *d);
+    let (starts, usual_duration) = expand_timeline(&set.s_entries)?;
 
     let media_pattern = format!("{base_url}{media_raw}");
 
     let mut mappings = mappings.lock().unwrap();
     for repid in &set.rep_ids {
-        match mappings.get_mut(repid) {
-            Some(existing) if existing.duration != d || existing.media_pattern != media_pattern => {
-                // Segment duration (or the underlying URL pattern) changed
-                // since this representation's mapping was established —
-                // don't risk translating $Number$ to the wrong $Time$ for
-                // the rest of the session.
-                tracing::warn!(
-                    "DRM proxy: representation {} changed duration/pattern \
-                     (mapped duration={} now={}) — falling back to passthrough",
-                    repid,
-                    existing.duration,
-                    d
-                );
-                return None;
-            }
-            Some(existing) => {
-                // Keep the live edge fresh every refresh — this is what
-                // `resolve_url` anchors/re-anchors against, independent of
-                // whatever `startNumber` we advertise below (ffmpeg ignores
-                // it — see the `NumberMapping` doc comment).
-                existing.latest_live_t = t;
-            }
-            None => {
-                mappings.insert(
-                    repid.clone(),
-                    NumberMapping {
-                        duration: d,
-                        timescale,
-                        media_pattern: media_pattern.clone(),
-                        latest_live_t: t,
-                        epoch_t: None,
-                        anchor_wall_clock: None,
-                        anchor_live_t: None,
-                    },
-                );
-            }
-        }
+        mappings
+            .entry(repid.clone())
+            .and_modify(|m| m.refresh(media_pattern.clone(), &starts))
+            .or_insert_with(|| {
+                NumberMapping::new(usual_duration, timescale, media_pattern.clone(), &starts)
+            });
     }
+    // Held fixed for the session: ffmpeg derives its numbers from it.
+    let d = mappings[&set.rep_ids[0]].duration;
 
     // Cosmetic only — ffmpeg's dash demuxer doesn't consult this value for
     // $Number$+duration live addressing (see `NumberMapping` doc comment);
@@ -1274,6 +1317,21 @@ fn number_route_to_cdn_path(
     let mapping = guard.get_mut(repid)?;
     let (real_url, delay) = mapping.resolve_url(repid, number)?;
     Some((real_url.replacen("://", "/", 1), delay))
+}
+
+/// Whether the segment behind a `/cdnnum/` route is one a manifest listed, as
+/// opposed to a guess past the end of the known timeline.
+fn number_is_listed(rest: &str, mappings: &NumberMappings) -> bool {
+    let Some((repid, number)) = rest.split_once('/') else {
+        return false;
+    };
+    let Ok(number) = number.parse::<u64>() else {
+        return false;
+    };
+    mappings.lock().unwrap().get(repid).is_some_and(|m| {
+        m.first_number
+            .is_some_and(|first| (number as i128 - first) < m.starts.len() as i128)
+    })
 }
 
 /// Every `"scheme://host"` (lowercase) that `https://` or `http://` precedes in
@@ -1530,6 +1588,41 @@ mod tests {
         entries.iter().map(|s| s.to_string()).collect()
     }
 
+    /// A demuxer blocked on the old channel's proxy must see its connection
+    /// close, or mpv never gets to the next channel.
+    #[tokio::test]
+    async fn dropping_the_proxy_closes_a_connection_in_progress() {
+        use tokio::io::AsyncReadExt;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (accepted_tx, mut accepted) = tokio::sync::mpsc::unbounded_channel();
+        let proxy = DrmProxy {
+            mpd_url: String::new(),
+            _task: tokio::spawn(serve(listener, move |stream| {
+                let accepted_tx = accepted_tx.clone();
+                async move {
+                    accepted_tx.send(()).unwrap();
+                    // A segment the CDN is still sending: never answered.
+                    std::future::pending::<()>().await;
+                    drop(stream);
+                }
+            })),
+        };
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        accepted.recv().await.unwrap();
+
+        drop(proxy);
+
+        let read = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            client.read(&mut [0u8; 1]),
+        )
+        .await
+        .expect("connection still open after the proxy was dropped");
+        assert!(matches!(read, Ok(0) | Err(_)));
+    }
+
     #[test]
     fn test_segment_cache_miss_then_hit() {
         let cache: SegmentCache = Mutex::new(HashMap::new());
@@ -1733,61 +1826,109 @@ mod tests {
             "latest_live_t must track every refresh"
         );
         assert_eq!(
-            m.epoch_t, None,
+            m.first_number, None,
             "no anchor until a real /cdnnum/ request arrives"
         );
     }
 
+    /// The audio timeline Orange served for TF1 on 2027-01-01 around an ad
+    /// break: segments cut short, one stretched, then back to the usual 92160.
+    fn spliced_mpd(audio_t: u64) -> String {
+        sample_mpd(audio_t).replace(
+            &format!(r#"<S t="{audio_t}" d="92160" r="15"/>"#),
+            &format!(
+                r#"<S t="{audio_t}" d="92160" r="7"/><S d="2048"/><S d="47104"/><S d="135168"/><S d="92160" r="1"/><S d="14336"/><S d="77824"/><S d="92160" r="2"/>"#
+            ),
+        )
+    }
+
+    fn audio_time(number: u64, mappings: &NumberMappings) -> u64 {
+        let route = format!("audio_fra=104000/{number}");
+        let (path, _) = number_route_to_cdn_path(&route, mappings).expect("mapped");
+        let after = path.rsplit_once("104000-").expect("segment url").1;
+        after.split('.').next().unwrap().parse().unwrap()
+    }
+
+    // ffmpeg's dash demuxer spins on a live SegmentTimeline and then ignores
+    // mpv's `stop`, so the next channel never loads. An ad break must not hand
+    // it one, and every number must name a segment that exists.
     #[test]
-    fn test_number_mapping_falls_back_when_duration_changes() {
+    fn ad_break_in_the_first_manifest_is_addressed_by_number() {
         let mappings = Mutex::new(HashMap::new());
-        let epoch_t = 85_000_000_000_000u64;
-        let _ = derive_and_rewrite_number_mappings(&sample_mpd(epoch_t), &mappings);
+        let t0 = 85_000_000_000_000u64;
+        let out = derive_and_rewrite_number_mappings(&spliced_mpd(t0), &mappings);
 
-        // Simulate a duration change (e.g. an SCTE ad-break splice) on the
-        // next refresh — same shape, different `d`. Only audio's `d="92160"`
-        // matches, so video (`d="1152"`) is unaffected by this replace and
-        // should keep rewriting normally — the fallback is per-representation.
-        let changed = sample_mpd(epoch_t + 92160).replace(r#"d="92160""#, r#"d="48000""#);
-        let out = derive_and_rewrite_number_mappings(&changed, &mappings);
+        assert!(!out.contains(&format!(r#"<S t="{t0}""#)), "{out}");
+        assert!(out.contains(r#"duration="92160""#), "{out}");
 
-        // Audio falls back to passthrough: original SegmentTimeline preserved.
-        assert!(
-            out.contains(r#"media="ch1-$RepresentationID$-$Time$.dash?tok=abc""#),
-            "audio should fall back to passthrough: {out}"
-        );
-        assert!(out.contains("SegmentTimeline"));
-        // Video is untouched by the audio-only duration change and still rewrites.
-        assert!(
-            out.contains("media=\"/cdnnum/$RepresentationID$/$Number$\""),
-            "video should still be rewritten independently: {out}"
-        );
-
-        // The stored audio mapping is untouched by the failed attempt.
-        let stored = mappings.lock().unwrap();
-        assert_eq!(stored.get("audio_fra=104000").unwrap().duration, 92160);
+        let served: Vec<u64> = (500..518).map(|n| audio_time(n, &mappings)).collect();
+        let durations = [
+            92160, 92160, 92160, 92160, 92160, 92160, 92160, 92160, 2048, 47104, 135168, 92160,
+            92160, 14336, 77824, 92160, 92160,
+        ];
+        let mut expected = vec![t0];
+        for d in durations {
+            expected.push(expected.last().unwrap() + d);
+        }
+        assert_eq!(served, expected);
     }
 
     #[test]
-    fn test_number_mapping_falls_back_on_multiple_s_entries() {
+    fn ad_break_starting_mid_playback_keeps_numbers_on_real_segments() {
         let mappings = Mutex::new(HashMap::new());
-        // Only audio's timeline gets the extra <S> entry — video's stays
-        // single-entry and should still qualify/rewrite independently.
-        let mpd = sample_mpd(85_000_000_000_000).replace(
-            r#"<S t="85000000000000" d="92160" r="15"/>"#,
-            r#"<S t="85000000000000" d="92160" r="7"/><S t="85000000737280" d="92160" r="7"/>"#,
-        );
+        let t0 = 85_000_000_000_000u64;
+        derive_and_rewrite_number_mappings(&sample_mpd(t0), &mappings);
+        assert_eq!(audio_time(500, &mappings), t0);
+
+        // Eight segments later the window ends with the ad break.
+        let t8 = t0 + 8 * 92160;
+        let out = derive_and_rewrite_number_mappings(&spliced_mpd(t8), &mappings);
+        assert!(!out.contains(&format!(r#"<S t="{t8}""#)), "{out}");
+
+        assert_eq!(audio_time(508, &mappings), t8);
+        let splice = t8 + 8 * 92160;
+        assert_eq!(audio_time(516, &mappings), splice);
+        assert_eq!(audio_time(517, &mappings), splice + 2048);
+        assert_eq!(audio_time(518, &mappings), splice + 2048 + 47104);
+        assert_eq!(audio_time(519, &mappings), splice + 2048 + 47104 + 135168);
+    }
+
+    // Past the last segment the manifest listed, the next start is a guess: an
+    // ad break may have begun since. The proxy must refresh before fetching.
+    #[test]
+    fn number_past_the_known_timeline_asks_for_a_refresh() {
+        let mappings = Mutex::new(HashMap::new());
+        let t0 = 85_000_000_000_000u64;
+        derive_and_rewrite_number_mappings(&sample_mpd(t0), &mappings);
+        audio_time(500, &mappings);
+
+        assert!(number_is_listed("audio_fra=104000/515", &mappings));
+        assert!(!number_is_listed("audio_fra=104000/516", &mappings));
+        derive_and_rewrite_number_mappings(&sample_mpd(t0 + 92160), &mappings);
+        assert!(number_is_listed("audio_fra=104000/516", &mappings));
+    }
+
+    #[test]
+    fn timeline_with_open_ended_repeat_passes_through() {
+        let mappings = Mutex::new(HashMap::new());
+        let mpd =
+            sample_mpd(85_000_000_000_000).replace(r#"d="92160" r="15""#, r#"d="92160" r="-1""#);
         let out = derive_and_rewrite_number_mappings(&mpd, &mappings);
-        assert!(
-            out.contains(r#"media="ch1-$RepresentationID$-$Time$.dash?tok=abc""#),
-            "audio's multi-run timeline should pass through: {out}"
-        );
-        assert!(
-            out.contains("media=\"/cdnnum/$RepresentationID$/$Number$\""),
-            "video should still be rewritten: {out}"
-        );
+        assert!(out.contains(r#"d="92160" r="-1""#), "{out}");
         assert!(mappings.lock().unwrap().get("audio_fra=104000").is_none());
-        assert!(mappings.lock().unwrap().contains_key("video=457600"));
+    }
+
+    #[test]
+    fn segment_history_does_not_grow_without_bound() {
+        let mappings = Mutex::new(HashMap::new());
+        let t0 = 85_000_000_000_000u64;
+        for i in 0..2000 {
+            derive_and_rewrite_number_mappings(&sample_mpd(t0 + i * 92160), &mappings);
+            // Keep the anchor moving like a real player does.
+            assert_eq!(audio_time(500 + i, &mappings), t0 + i * 92160);
+        }
+        let kept = mappings.lock().unwrap()["audio_fra=104000"].starts.len();
+        assert!(kept < 400, "kept {kept} segments for a 30 s window");
     }
 
     #[test]
@@ -1833,17 +1974,8 @@ mod tests {
         let epoch_t = 85_000_000_000_000u64;
         derive_and_rewrite_number_mappings(&sample_mpd(epoch_t), &mappings);
 
-        // Anchor at number=1 -> epoch_t == the manifest's live t.
-        number_route_to_cdn_path("audio_fra=104000/1", &mappings).unwrap();
-        assert_eq!(
-            mappings
-                .lock()
-                .unwrap()
-                .get("audio_fra=104000")
-                .unwrap()
-                .epoch_t,
-            Some(epoch_t as i128)
-        );
+        // Anchor at number=1 -> the manifest's live t.
+        assert_eq!(audio_time(1, &mappings), epoch_t);
 
         // Live edge jumps far ahead of the established anchor — beyond
         // REANCHOR_TOLERANCE_SECONDS worth of ticks (600s * 48000 = 28.8M
@@ -1876,16 +2008,9 @@ mod tests {
         // Live edge advances normally (a few segments, well inside
         // tolerance) — the anchor must NOT move.
         derive_and_rewrite_number_mappings(&sample_mpd(epoch_t + 5 * 92160), &mappings);
-        number_route_to_cdn_path("audio_fra=104000/6", &mappings).unwrap();
-
         assert_eq!(
-            mappings
-                .lock()
-                .unwrap()
-                .get("audio_fra=104000")
-                .unwrap()
-                .epoch_t,
-            Some(epoch_t as i128),
+            audio_time(7, &mappings),
+            epoch_t + 6 * 92160,
             "normal sequential playback must not trigger a re-anchor"
         );
     }
@@ -1941,30 +2066,22 @@ mod tests {
         assert!(number_route_to_cdn_path("nonexistent=1/1", &mappings).is_none());
     }
 
-    #[test]
-    fn test_number_mapping_time_for_number() {
-        assert_eq!(NumberMapping::time_for_number(1000, 92160, 1), 1000);
-        assert_eq!(NumberMapping::time_for_number(1000, 92160, 2), 1000 + 92160);
+    /// 1.92 s segments, a 16-segment window starting at `live_t`.
+    fn uniform_mapping(live_t: u64) -> NumberMapping {
+        let starts: Vec<u64> = (0..16).map(|i| live_t + i * 92160).collect();
+        let pattern = "https://x/$RepresentationID$-$Time$".to_string();
+        NumberMapping::new(92160, 48000, pattern, &starts)
     }
 
     #[test]
     fn test_number_mapping_resolve_url_anchors_then_reuses() {
         let live_t = 85_000_000_000_000u64;
-        let mut m = NumberMapping {
-            duration: 92160,
-            timescale: 48000,
-            media_pattern: "https://x/$RepresentationID$-$Time$".to_string(),
-            latest_live_t: live_t,
-            epoch_t: None,
-            anchor_wall_clock: None,
-            anchor_live_t: None,
-        };
+        let mut m = uniform_mapping(live_t);
         // First call anchors: number=3 is treated as "now" (latest_live_t).
         assert_eq!(
             m.resolve_url("audio_fra=104000", 3).unwrap().0,
             format!("https://x/audio_fra=104000-{live_t}")
         );
-        assert_eq!(m.epoch_t, Some(live_t as i128 - 2 * 92160));
         // Subsequent calls reuse the anchor.
         assert_eq!(
             m.resolve_url("audio_fra=104000", 4).unwrap().0,
@@ -1984,15 +2101,7 @@ mod tests {
     #[test]
     fn test_number_mapping_throttles_requests_ahead_of_live_edge() {
         let live_t = 85_000_000_000_000u64;
-        let mut m = NumberMapping {
-            duration: 92160, // 1.92s at timescale 48000
-            timescale: 48000,
-            media_pattern: "https://x/$RepresentationID$-$Time$".to_string(),
-            latest_live_t: live_t,
-            epoch_t: None,
-            anchor_wall_clock: None,
-            anchor_live_t: None,
-        };
+        let mut m = uniform_mapping(live_t);
         // Anchor at number=1 -> 0s ahead, no delay.
         let (_, delay1) = m.resolve_url("r", 1).unwrap();
         assert!(delay1.is_zero());
@@ -2033,15 +2142,7 @@ mod tests {
     #[test]
     fn test_number_mapping_throttle_does_not_grow_from_stale_latest_live_t() {
         let live_t = 85_000_000_000_000u64;
-        let mut m = NumberMapping {
-            duration: 92160,
-            timescale: 48000,
-            media_pattern: "https://x/$RepresentationID$-$Time$".to_string(),
-            latest_live_t: live_t,
-            epoch_t: None,
-            anchor_wall_clock: None,
-            anchor_live_t: None,
-        };
+        let mut m = uniform_mapping(live_t);
         // Anchor at number=1: by construction this resolves to exactly
         // live_t (0s ahead) — anchoring always makes the anchoring request
         // itself land on the live edge, whatever number it names.
