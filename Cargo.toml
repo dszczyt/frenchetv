@@ -13,3 +13,12 @@ rust-version = "1.97"
 version = "0.1.0"
 authors = ["Damien Szczyt <damien.szczyt@gmail.com>"]
 license = "MIT"
+
+# Every video frame is converted pixel by pixel in these two crates. Unoptimized,
+# that leaves almost no slack in the 40 ms a 25 fps frame has (37 ms measured in
+# `render_frame`, against 19 ms with this and in release).
+[profile.dev.package.ecolor]
+opt-level = 2
+
+[profile.dev.package.epaint]
+opt-level = 2
