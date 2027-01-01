@@ -9,6 +9,7 @@ use anyhow::{bail, Context, Result};
 ///
 /// The MPD is rewritten so every `https://HOST/...` CDN URL becomes
 /// `/cdn/https/HOST/...` and `ContentProtection` elements are stripped.
+use frenchetv_core::redact;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -125,8 +126,9 @@ pub async fn start(
     let (mpd_fallback, initial_hosts) =
         rewrite_mpd(&mpd_text, &mpd_base_url, port, &number_mappings);
     tracing::info!(
-        "DRM proxy initial MPD:\n{}",
-        &mpd_fallback[..mpd_fallback.len().min(4000)]
+        "DRM proxy initial MPD: {} bytes, hosts={:?}",
+        mpd_fallback.len(),
+        initial_hosts
     );
 
     // The proxy forwards CDN auth headers (incl. the operator session cookie) on
@@ -172,7 +174,7 @@ pub async fn start(
     }));
 
     let mpd_url = format!("http://127.0.0.1:{}/manifest.mpd", port);
-    tracing::info!("DRM proxy started at {}", mpd_url);
+    tracing::info!("DRM proxy started on port {}", port);
     Ok(DrmProxy {
         mpd_url,
         _task: task,
@@ -320,10 +322,17 @@ async fn handle_connection(stream: TcpStream, state: Arc<ProxyState>) -> Result<
             }
         }
 
-        tracing::debug!("DRM proxy request: {}", &path[..path.len().min(200)]);
+        tracing::debug!(
+            "DRM proxy request: {}",
+            request_label(&path, &state.number_mappings)
+        );
         let (status, content_type, body) = dispatch(&path, &state).await;
         if status != "200 OK" {
-            tracing::warn!("DRM proxy {} → {}", path, status);
+            tracing::warn!(
+                "DRM proxy {} → {}",
+                request_label(&path, &state.number_mappings),
+                status
+            );
         }
 
         // One write_all for headers+body instead of two — halves the syscalls
@@ -343,6 +352,48 @@ async fn handle_connection(stream: TcpStream, state: Arc<ProxyState>) -> Result<
         reader.write_all(&response).await?;
         reader.flush().await?;
     }
+}
+
+/// What to log of a request path, which for `/cdn/` holds a signed URL.
+fn request_label(path: &str, mappings: &NumberMappings) -> String {
+    let path = path.split('?').next().unwrap_or_default();
+    if path == "/manifest.mpd" {
+        return "manifest".to_owned();
+    }
+    if let Some(cdn_path) = path.strip_prefix("/cdn/") {
+        return cdn_path_to_url(cdn_path)
+            .map(|url| segment_label(&url, mappings))
+            .unwrap_or_else(|_| "malformed /cdn/ request".to_owned());
+    }
+    let numbered = path
+        .strip_prefix("/cdnnum/")
+        .and_then(|rest| rest.split_once('/'))
+        .and_then(|(repid, number)| Some((repid, number.parse::<u64>().ok()?)))
+        .filter(|(repid, _)| mappings.lock().unwrap().contains_key(*repid));
+    match numbered {
+        Some((repid, number)) => format!("{repid} number={number}"),
+        None => "unknown route".to_owned(),
+    }
+}
+
+/// What to log of a signed segment URL: its host, its representation when the
+/// manifest declares it, and its time (or number).
+fn segment_label(url: &str, mappings: &NumberMappings) -> String {
+    // The query goes first: a token in it can contain `/`.
+    let path = url.split(['?', '#']).next().unwrap_or_default();
+    let file = path.rsplit('/').next().unwrap_or_default();
+    let mappings = mappings.lock().unwrap();
+    let repid = mappings
+        .keys()
+        .filter(|id| file.contains(id.as_str()))
+        .max_by_key(|id| id.len())
+        .map_or("?", String::as_str);
+    let segment = file
+        .rsplit_once('.')
+        .and_then(|(stem, _)| stem.rsplit_once('-'))
+        .and_then(|(_, t)| t.parse::<u64>().ok())
+        .map_or("?".to_owned(), |t| t.to_string());
+    format!("{} {repid} segment={segment}", redact::url(url))
 }
 
 async fn dispatch(
@@ -381,8 +432,8 @@ async fn dispatch(
             Err(e) => {
                 tracing::error!(
                     "DRM proxy segment error for {} ({}): {:#}",
-                    path,
-                    cdn_path,
+                    request_label(path, &state.number_mappings),
+                    request_label(&format!("/cdn/{cdn_path}"), &state.number_mappings),
                     e
                 );
                 return (
@@ -444,9 +495,9 @@ async fn fetch_live_mpd(state: &Arc<ProxyState>) -> String {
             match resp.text().await {
                 Ok(text) => {
                     tracing::debug!(
-                        "DRM proxy: refreshed live MPD ({} bytes, url={})",
+                        "DRM proxy: refreshed live MPD ({} bytes from {})",
                         text.len(),
-                        &final_url[..final_url.len().min(120)]
+                        redact::url(&final_url)
                     );
                     let (rewritten, hosts) =
                         rewrite_mpd(&text, &final_url, state.proxy_port, &state.number_mappings);
@@ -457,7 +508,10 @@ async fn fetch_live_mpd(state: &Arc<ProxyState>) -> String {
                     rewritten
                 }
                 Err(e) => {
-                    tracing::warn!("DRM proxy: MPD body read failed ({}), using fallback", e);
+                    tracing::warn!(
+                        "DRM proxy: MPD body read failed ({}), using fallback",
+                        e.without_url()
+                    );
                     state.mpd_fallback.clone()
                 }
             }
@@ -470,7 +524,10 @@ async fn fetch_live_mpd(state: &Arc<ProxyState>) -> String {
             state.mpd_fallback.clone()
         }
         Err(e) => {
-            tracing::warn!("DRM proxy: MPD refresh failed ({}), using fallback", e);
+            tracing::warn!(
+                "DRM proxy: MPD refresh failed ({}), using fallback",
+                e.without_url()
+            );
             state.mpd_fallback.clone()
         }
     };
@@ -484,15 +541,11 @@ async fn fetch_and_decrypt(cdn_path: &str, state: &Arc<ProxyState>) -> Result<Ve
     // cdn_path is "https/HOST/PATH?QUERY" or "http/HOST/PATH?QUERY"
     let real_url = cdn_path_to_url(cdn_path)?;
     ensure_allowed_host(&real_url, &state.allowed_hosts.lock().unwrap())?;
-    tracing::debug!("DRM proxy → {}", real_url);
-    // Log URL after url-crate normalization so we can detect encoding changes.
+    let label = segment_label(&real_url, &state.number_mappings);
+    // Tell when url-crate normalization changes the URL (encoding changes).
     if let Ok(parsed) = url::Url::parse(&real_url) {
         if parsed.as_str() != real_url {
-            tracing::warn!(
-                "DRM proxy URL normalised: {} → {}",
-                real_url,
-                parsed.as_str()
-            );
+            tracing::warn!("DRM proxy: URL changed by normalisation for {}", label);
         }
     }
 
@@ -501,26 +554,30 @@ async fn fetch_and_decrypt(cdn_path: &str, state: &Arc<ProxyState>) -> Result<Ve
     // The CDN validates Origin/Referer for CORS, User-Agent for client detection,
     // and the wassup session cookie for authentication — all are required.
     // The shared cookie jar (populated during MPD fetch) also applies automatically.
-    tracing::debug!("DRM proxy → CDN: {}", &real_url[..real_url.len().min(120)]);
+    tracing::debug!("DRM proxy → CDN: {}", label);
     let mut req = state.client.get(&real_url);
     for (name, value) in &state.cdn_headers {
         req = req.header(name.as_str(), value.as_str());
     }
-    let resp = req.send().await.context("CDN fetch")?;
+    let resp = req
+        .send()
+        .await
+        .map_err(reqwest::Error::without_url)
+        .context("CDN fetch")?;
     if !resp.status().is_success() {
         let status = resp.status();
-        for (k, v) in resp.headers() {
-            tracing::info!(
-                "DRM proxy CDN error header: {}: {}",
-                k,
-                v.to_str().unwrap_or("?")
-            );
-        }
+        // Names only: values can be cookies or signed redirect targets.
+        let header_names: Vec<&str> = resp.headers().keys().map(|k| k.as_str()).collect();
+        tracing::info!("DRM proxy CDN error headers: {:?}", header_names);
         let body = resp.text().await.unwrap_or_default();
-        tracing::info!("DRM proxy CDN error body: {}", &body[..body.len().min(500)]);
+        tracing::info!("DRM proxy CDN error body: {}", redact::body(&body));
         bail!("CDN returned {}", status);
     }
-    let data = resp.bytes().await.context("CDN body")?;
+    let data = resp
+        .bytes()
+        .await
+        .map_err(reqwest::Error::without_url)
+        .context("CDN body")?;
 
     // Detect whether this is an init segment or media segment by checking for moof.
     let is_media = fmp4::find_box(&data, b"moof").is_some();
@@ -538,7 +595,7 @@ async fn fetch_and_decrypt(cdn_path: &str, state: &Arc<ProxyState>) -> Result<Ve
                 "DRM proxy: segment has {} moof / {} mdat boxes (expected 1/1) {}",
                 moof_count,
                 mdat_count,
-                cdn_path.rsplit('/').next().unwrap_or(cdn_path)
+                label
             );
         }
     }
@@ -594,10 +651,7 @@ async fn fetch_and_decrypt(cdn_path: &str, state: &Arc<ProxyState>) -> Result<Ve
                 tracing::warn!("DRM proxy: init auto-fetch failed: {:#}", e);
             }
         } else {
-            tracing::warn!(
-                "DRM proxy: cannot derive init URL from: {}",
-                &real_url[..real_url.len().min(120)]
-            );
+            tracing::warn!("DRM proxy: cannot derive init URL from: {}", label);
         }
     }
 
@@ -665,14 +719,13 @@ async fn fetch_and_decrypt(cdn_path: &str, state: &Arc<ProxyState>) -> Result<Ve
     // size, to check whether repeated fetches of the same cdn_path are getting
     // progressively larger (growing/chunked CMAF segment) or byte-identical
     // (something else re-triggering ffmpeg's request).
-    let seg_name = cdn_path.rsplit('/').next().unwrap_or(cdn_path);
     if elapsed.as_millis() > 1000 {
         tracing::warn!(
             "DRM proxy: slow segment {}ms cdn_bytes={} out_bytes={} {}",
             elapsed.as_millis(),
             data.len(),
             result.len(),
-            seg_name
+            label
         );
     } else {
         tracing::debug!(
@@ -680,7 +733,7 @@ async fn fetch_and_decrypt(cdn_path: &str, state: &Arc<ProxyState>) -> Result<Ve
             elapsed.as_millis(),
             data.len(),
             result.len(),
-            seg_name
+            label
         );
     }
     Ok(result)
@@ -698,7 +751,7 @@ fn ensure_allowed_host(real_url: &str, allowed_hosts: &HashSet<String>) -> Resul
             h,
             allowed_hosts
         ),
-        None => bail!("DRM proxy: could not parse host from {}", real_url),
+        None => bail!("DRM proxy: could not parse the host of a CDN URL"),
     }
 }
 
@@ -709,7 +762,7 @@ fn cdn_path_to_url(cdn_path: &str) -> Result<String> {
     } else if let Some(rest) = cdn_path.strip_prefix("http/") {
         Ok(format!("http://{}", rest))
     } else {
-        bail!("unrecognised cdn_path format: {}", cdn_path)
+        bail!("unrecognised cdn_path format ({} bytes)", cdn_path.len())
     }
 }
 
@@ -1403,10 +1456,8 @@ fn resolve_relative_base_urls(mpd: &str, mpd_base_url: &str) -> String {
                     {
                         out.push_str(mpd_dir);
                         tracing::debug!(
-                            "DRM proxy: resolved relative BaseURL {:?} → {}{}",
-                            content,
-                            mpd_dir,
-                            content
+                            "DRM proxy: resolved relative BaseURL against {}",
+                            redact::url(mpd_dir)
                         );
                     }
                     out.push_str(content);
@@ -1523,23 +1574,31 @@ fn derive_init_url(media_url: &str) -> Option<String> {
 async fn fetch_and_store_init(init_url: &str, state: &Arc<ProxyState>) -> Result<()> {
     tracing::info!(
         "DRM proxy: fetching init segment: {}",
-        &init_url[..init_url.len().min(120)]
+        segment_label(init_url, &state.number_mappings)
     );
     let mut req = state.client.get(init_url);
     for (name, value) in &state.cdn_headers {
         req = req.header(name.as_str(), value.as_str());
     }
-    let resp = req.send().await.context("init segment CDN fetch")?;
+    let resp = req
+        .send()
+        .await
+        .map_err(reqwest::Error::without_url)
+        .context("init segment CDN fetch")?;
     if !resp.status().is_success() {
         let status = resp.status();
         let body = resp.text().await.unwrap_or_default();
         bail!(
             "init segment CDN returned {} (body: {})",
             status,
-            &body[..body.len().min(200)]
+            redact::body(&body)
         );
     }
-    let data = resp.bytes().await.context("init segment CDN body")?;
+    let data = resp
+        .bytes()
+        .await
+        .map_err(reqwest::Error::without_url)
+        .context("init segment CDN body")?;
     match fmp4::parse_init_segment(&data, state.mpd_scheme) {
         Ok(Some(info)) => {
             tracing::info!(
@@ -1621,6 +1680,45 @@ mod tests {
         .await
         .expect("connection still open after the proxy was dropped");
         assert!(matches!(read, Ok(0) | Err(_)));
+    }
+
+    #[test]
+    fn a_logged_request_names_the_segment_without_its_signed_url() {
+        let mappings = Mutex::new(HashMap::new());
+        derive_and_rewrite_number_mappings(&sample_mpd(85_000_000_000_000), &mappings);
+        let cdn = "https://cdn.example";
+        for (path, logged) in [
+            ("/manifest.mpd", "manifest".to_owned()),
+            (
+                "/cdnnum/audio_fra=104000/42",
+                "audio_fra=104000 number=42".to_owned(),
+            ),
+            (
+                "/cdn/https/cdn.example/SECRET/ch1-audio_fra=104000-8500.dash?t=a/SECRET",
+                format!("{cdn} audio_fra=104000 segment=8500"),
+            ),
+            // An init segment has no time, an unlisted name is not shown.
+            (
+                "/cdn/https/cdn.example/ch1-audio_fra=104000.dash?SECRET-1.2",
+                format!("{cdn} audio_fra=104000 segment=?"),
+            ),
+            (
+                "/cdn/https/cdn.example/a/SECRET-SECRET.dash",
+                format!("{cdn} ? segment=?"),
+            ),
+            ("/cdn/SECRET", "malformed /cdn/ request".to_owned()),
+            ("/cdnnum/SECRET/1", "unknown route".to_owned()),
+            ("/SECRET", "unknown route".to_owned()),
+        ] {
+            assert_eq!(request_label(path, &mappings), logged, "for {path}");
+        }
+        // The CDN side logs from the full URL, with its query.
+        let signed =
+            "https://cdn.example/SECRET/ch1-audio_fra=104000-8500.dash?t=a/SECRET-123.4#SECRET";
+        assert_eq!(
+            segment_label(signed, &mappings),
+            format!("{cdn} audio_fra=104000 segment=8500")
+        );
     }
 
     #[test]

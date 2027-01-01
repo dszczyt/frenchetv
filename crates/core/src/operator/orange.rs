@@ -7,6 +7,7 @@ use crate::channel::m3u::parse_m3u;
 use crate::channel::{Channel, ChannelCategory, StreamTemplate};
 use crate::epg::EpgData;
 use crate::error::OperatorError;
+use crate::redact;
 use crate::stream::{ProtectionData, StreamUrl};
 
 /// Fallback M3U shipped with the binary.
@@ -294,7 +295,10 @@ impl OrangeOperator {
     /// where `apiURL = '/api'` (injected at runtime via VITE_IDME_FRONT_API_URL).
     async fn trigger_aom_push(&self, login_base: &str, referer: &str) {
         let url = format!("{}/api/aom", login_base);
-        tracing::info!("Orange: triggering AOM push via POST {}", url);
+        tracing::info!(
+            "Orange: triggering AOM push via POST /aom on {}",
+            redact::url(&url)
+        );
         let builder = self
             .client
             .post(&url)
@@ -306,9 +310,9 @@ impl OrangeOperator {
             Ok(r) => {
                 let s = r.status();
                 let b = r.text().await.unwrap_or_default();
-                tracing::info!("Orange POST /api/aom: {} — {:.300}", s, b);
+                tracing::info!("Orange POST /api/aom: {} — {}", s, redact::body(&b));
             }
-            Err(e) => tracing::warn!("Orange POST /api/aom: {}", e),
+            Err(e) => tracing::warn!("Orange POST /api/aom: {}", e.without_url()),
         }
     }
 
@@ -446,7 +450,11 @@ impl Operator for OrangeOperator {
 
         let status = resp.status();
         let body1_text = resp.text().await.unwrap_or_default();
-        tracing::debug!("Orange /api/access: {} — {:.200}", status, body1_text);
+        tracing::debug!(
+            "Orange /api/access: {} — {}",
+            status,
+            redact::body(&body1_text)
+        );
 
         if !status.is_success() {
             return Err(OperatorError::UnexpectedResponse {
@@ -481,7 +489,11 @@ impl Operator for OrangeOperator {
                 } else {
                     "Orange a redirigé la connexion vers une page inattendue."
                 };
-                tracing::warn!("Orange /api/access redirect to: {}", location);
+                tracing::warn!(
+                    "Orange /api/access redirect to: {} (captcha={})",
+                    redact::url(location),
+                    location.contains("captcha")
+                );
                 return Err(OperatorError::AuthFailed(msg.to_string()));
             }
             "authnByApp" => {
@@ -519,7 +531,11 @@ impl Operator for OrangeOperator {
 
         let status = resp.status();
         let body2_text = resp.text().await.unwrap_or_default();
-        tracing::debug!("Orange /api/login: {} — {:.300}", status, body2_text);
+        tracing::debug!(
+            "Orange /api/login: {} — {}",
+            status,
+            redact::body(&body2_text)
+        );
 
         if !status.is_success() {
             return Err(OperatorError::AuthFailed(format!(
@@ -576,7 +592,7 @@ impl Operator for OrangeOperator {
 
         if !status.is_success() {
             let body = resp.text().await.unwrap_or_default();
-            tracing::debug!("Orange /api/password: {} — {:.300}", status, body);
+            tracing::debug!("Orange /api/password: {} — {}", status, redact::body(&body));
             return Err(OperatorError::AuthFailed(format!(
                 "password rejected (HTTP {}): {}",
                 status,
@@ -588,7 +604,10 @@ impl Operator for OrangeOperator {
             Some(v) => self.wassup = Some(v),
             None => {
                 let body3_text = resp.text().await.unwrap_or_default();
-                tracing::debug!("Orange /api/password no wassup: {:.300}", body3_text);
+                tracing::debug!(
+                    "Orange /api/password no wassup: {}",
+                    redact::body(&body3_text)
+                );
                 let body3: serde_json::Value =
                     serde_json::from_str(&body3_text).unwrap_or(serde_json::Value::Null);
                 let next = body3
@@ -640,8 +659,8 @@ impl Operator for OrangeOperator {
         };
         tracing::info!(
             "Orange: polling {} ({})",
-            poll_url,
-            if is_aom { "GET" } else { "POST" }
+            redact::url(&poll_url),
+            if is_aom { "GET /aom" } else { "POST /push" }
         );
 
         for attempt in 0..MAX_ATTEMPTS {
@@ -658,7 +677,7 @@ impl Operator for OrangeOperator {
                 match self.with_xsrf(b).send().await {
                     Ok(r) => r,
                     Err(e) => {
-                        tracing::warn!("aom poll {}: {}", attempt + 1, e);
+                        tracing::warn!("aom poll {}: {}", attempt + 1, e.without_url());
                         continue;
                     }
                 }
@@ -673,7 +692,7 @@ impl Operator for OrangeOperator {
                 match self.with_xsrf(b).send().await {
                     Ok(r) => r,
                     Err(e) => {
-                        tracing::warn!("push poll {}: {}", attempt + 1, e);
+                        tracing::warn!("push poll {}: {}", attempt + 1, e.without_url());
                         continue;
                     }
                 }
@@ -687,7 +706,12 @@ impl Operator for OrangeOperator {
             let body_text = resp.text().await.unwrap_or_default();
 
             if !status.is_success() {
-                tracing::debug!("poll {}: {} — {:.500}", attempt + 1, status, body_text);
+                tracing::debug!(
+                    "poll {}: {} — {}",
+                    attempt + 1,
+                    status,
+                    redact::body(&body_text)
+                );
                 continue;
             }
 
@@ -699,7 +723,7 @@ impl Operator for OrangeOperator {
                 .unwrap_or("(none)");
             tracing::info!("poll {}: nextStep={:?}", attempt + 1, next_step);
             if next_step != "authnByApp" && next_step != "pollingABA" {
-                tracing::debug!("poll {}: FULL BODY = {}", attempt + 1, body_text);
+                tracing::debug!("poll {}: {}", attempt + 1, redact::body(&body_text));
             }
 
             match next_step {
@@ -751,7 +775,10 @@ impl Operator for OrangeOperator {
                     tracing::info!("Orange remoteAccounts: {} account(s)", account_list.len());
 
                     if account_list.is_empty() {
-                        tracing::warn!("Orange remoteAccounts: empty list; body={}", body_text);
+                        tracing::warn!(
+                            "Orange remoteAccounts: empty list; body={}",
+                            redact::body(&body_text)
+                        );
                         continue;
                     }
 
@@ -787,14 +814,18 @@ impl Operator for OrangeOperator {
                     let login_resp = match self.with_xsrf(b).send().await {
                         Ok(r) => r,
                         Err(e) => {
-                            tracing::warn!("Orange /api/login: {}", e);
+                            tracing::warn!("Orange /api/login: {}", e.without_url());
                             continue;
                         }
                     };
 
                     let login_status = login_resp.status();
                     let login_body = login_resp.text().await.unwrap_or_default();
-                    tracing::info!("Orange /api/login: {} — {:.300}", login_status, login_body);
+                    tracing::info!(
+                        "Orange /api/login: {} — {}",
+                        login_status,
+                        redact::body(&login_body)
+                    );
 
                     let login_json: serde_json::Value =
                         serde_json::from_str(&login_body).unwrap_or_default();
@@ -873,7 +904,10 @@ impl Operator for OrangeOperator {
                 let body_text = match r.text().await {
                     Ok(t) => t,
                     Err(e) => {
-                        warn!("Orange: channel list read error: {}, using fallback", e);
+                        warn!(
+                            "Orange: channel list read error: {}, using fallback",
+                            e.without_url()
+                        );
                         return Ok(parse_m3u(FALLBACK_M3U));
                     }
                 };
@@ -882,8 +916,9 @@ impl Operator for OrangeOperator {
                         Ok(wrapper) => wrapper.channels,
                         Err(e) => {
                             warn!(
-                                "Orange: channel list parse error: {} — body: {:.300}",
-                                e, body_text
+                                "Orange: channel list parse error: {} — body: {}",
+                                e,
+                                redact::body(&body_text)
                             );
                             return Ok(parse_m3u(FALLBACK_M3U));
                         }
@@ -940,8 +975,8 @@ impl Operator for OrangeOperator {
                     with_logo,
                     locked_count
                 );
-                if let Some(ch) = channels.iter().find(|c| c.logo_url.is_some()) {
-                    tracing::debug!("Orange: sample logo_url = {:?}", ch.logo_url);
+                if let Some(logo_url) = channels.iter().find_map(|c| c.logo_url.as_deref()) {
+                    tracing::debug!("Orange: sample logo host = {}", redact::url(logo_url));
                 }
                 Ok(channels)
             }
@@ -959,7 +994,10 @@ impl Operator for OrangeOperator {
                 Ok(parse_m3u(FALLBACK_M3U))
             }
             Err(e) => {
-                warn!("Orange: channel list network error: {}, using fallback", e);
+                warn!(
+                    "Orange: channel list network error: {}, using fallback",
+                    e.without_url()
+                );
                 Ok(parse_m3u(FALLBACK_M3U))
             }
         }
@@ -982,8 +1020,9 @@ impl Operator for OrangeOperator {
         );
 
         tracing::debug!(
-            "Orange resolve_stream: GET {} (tv_token len={})",
-            stream_url,
+            "Orange resolve_stream: GET channel '{}' on {} (tv_token len={})",
+            channel.name,
+            redact::url(&stream_url),
             tv_token.len()
         );
         let mut req = self
@@ -1040,7 +1079,8 @@ impl Operator for OrangeOperator {
         };
 
         let parsed = url::Url::parse(&url_str).map_err(|e| {
-            OperatorError::ParseChannels(format!("invalid stream URL '{}': {}", url_str, e))
+            // Without the URL: this message is logged, and the URL is signed.
+            OperatorError::ParseChannels(format!("invalid stream URL: {}", e))
         })?;
 
         // Orange's CDN validates segment requests via session cookie + CORS headers.
@@ -1120,7 +1160,7 @@ fn extract_widevine_protection(
             format!("{}{}", LICENSE_ENDPOINT, raw_url)
         };
 
-        tracing::info!("widevine: resolved la_url = {}", la_url);
+        tracing::info!("widevine: license server = {}", redact::url(&la_url));
 
         let pssh = entry
             .get("initData")

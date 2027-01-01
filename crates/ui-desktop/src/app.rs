@@ -6,6 +6,7 @@ use crate::screens::setup::SetupAction;
 use crate::screens::{OtpScreen, PlayerScreen, PushWaitScreen, RestoringScreen, SetupScreen};
 use frenchetv_core::last_channel;
 use frenchetv_core::preview::{Scheduler, SchedulerConfig};
+use frenchetv_core::redact;
 use frenchetv_core::session as keyring_session;
 use frenchetv_core::{
     AuthPhase, Channel, Config, Operator, OperatorError, OperatorKind, OperatorRegistry, StreamUrl,
@@ -435,11 +436,8 @@ impl App {
                 return;
             }
         };
-        tracing::debug!(
-            "resolve_stream: starting for channel '{}' (id={})",
-            channel.name,
-            channel.id
-        );
+        // Not the id: for Orange it is a piece of the stream URL path.
+        tracing::debug!("resolve_stream: starting for channel '{}'", channel.name);
         self.rt.spawn(async move {
             let result = {
                 let op = op.lock().await;
@@ -447,7 +445,7 @@ impl App {
             };
             match result {
                 Ok(stream) => {
-                    tracing::debug!("resolve_stream: ok → {}", stream.url);
+                    tracing::debug!("resolve_stream: ok → {}", redact::url(stream.url.as_str()));
                     let _ = tx.send(AsyncMsg::StreamOk { stream, generation });
                 }
                 Err(OperatorError::InvalidCredentials) => {
@@ -518,7 +516,7 @@ impl App {
             // by the CDN during the manifest fetch are automatically included in the
             // proxy's subsequent segment requests (same client instance).
             let mpd_url = stream.url.to_string();
-            tracing::info!("DRM: stream URL = {}", mpd_url);
+            tracing::info!("DRM: stream on {}", redact::url(&mpd_url));
             let cdn_client = match reqwest::Client::builder()
                 .timeout(std::time::Duration::from_secs(30))
                 .cookie_store(true)
@@ -537,15 +535,13 @@ impl App {
             let mpd_resp = match req.send().await {
                 Ok(r) => r,
                 Err(e) => {
-                    return fail(format!("MPD fetch failed: {}", e));
+                    return fail(format!("MPD fetch failed: {}", e.without_url()));
                 }
             };
-            // Log any session cookies the CDN set (they are now in cdn_client's jar).
-            for value in mpd_resp.headers().get_all(reqwest::header::SET_COOKIE) {
-                if let Ok(s) = value.to_str() {
-                    let pair = s.split(';').next().unwrap_or("").trim();
-                    tracing::info!("DRM: CDN Set-Cookie during MPD fetch: {}", pair);
-                }
+            // Log the names of the session cookies the CDN set (they are now in
+            // cdn_client's jar). Never their values.
+            for cookie in mpd_resp.cookies() {
+                tracing::info!("DRM: CDN Set-Cookie during MPD fetch: {}", cookie.name());
             }
 
             // Capture the final URL *before* consuming the response body — reqwest
@@ -554,28 +550,28 @@ impl App {
             // MPD are relative to the final URL, not the original request URL.
             let final_mpd_url = mpd_resp.url().to_string();
             if final_mpd_url != mpd_url {
-                tracing::info!("DRM: MPD redirected: {} → {}", mpd_url, final_mpd_url);
+                tracing::info!(
+                    "DRM: MPD redirected: {} → {}",
+                    redact::url(&mpd_url),
+                    redact::url(&final_mpd_url)
+                );
             }
 
             let mpd_text = match mpd_resp.text().await {
                 Ok(t) => t,
                 Err(e) => {
-                    return fail(format!("MPD read failed: {}", e));
+                    return fail(format!("MPD read failed: {}", e.without_url()));
                 }
             };
 
             tracing::info!(
-                "widevine: protection la_url={} pssh={:?} mpd_len={}",
-                protection.la_url,
+                "widevine: protection license_server={} pssh={:?} mpd_len={}",
+                redact::url(&protection.la_url),
                 protection
                     .pssh
                     .as_ref()
                     .map(|p| format!("{} bytes", p.len())),
                 mpd_text.len()
-            );
-            tracing::debug!(
-                "widevine: MPD text =\n{}",
-                &mpd_text[..mpd_text.len().min(4000)]
             );
 
             // ── Fetch init segment: extract Widevine PSSH for license exchange ──
@@ -587,8 +583,8 @@ impl App {
             let init_pssh: Option<Vec<u8>> =
                 if let Some(probe_url) = probe_init_segment_url(&mpd_text, &final_mpd_url) {
                     tracing::info!(
-                        "DRM: fetching init segment for Widevine PSSH: {}",
-                        &probe_url[..probe_url.len().min(150)]
+                        "DRM: fetching init segment for Widevine PSSH on {}",
+                        redact::url(&probe_url)
                     );
                     let mut req = cdn_client.get(&probe_url);
                     for (k, v) in &stream.headers {
@@ -608,7 +604,7 @@ impl App {
                                 pssh
                             }
                             Err(e) => {
-                                tracing::warn!("DRM: init segment body error: {}", e);
+                                tracing::warn!("DRM: init segment body error: {}", e.without_url());
                                 None
                             }
                         },
@@ -617,7 +613,7 @@ impl App {
                             None
                         }
                         Err(e) => {
-                            tracing::warn!("DRM: init segment fetch error: {}", e);
+                            tracing::warn!("DRM: init segment fetch error: {}", e.without_url());
                             None
                         }
                     }

@@ -145,7 +145,7 @@ async fn omaha_fetch_url(client: &reqwest::Client) -> Result<String> {
         .await
         .context("reading Omaha response")?;
 
-    tracing::debug!("widevine omaha response: {}", xml);
+    tracing::debug!("widevine omaha response: {} bytes", xml.len());
 
     let codebase = xml
         .split("codebase=\"")
@@ -186,7 +186,10 @@ fn extract_cdm_from_zip(bytes: &[u8]) -> Result<Vec<u8>> {
 
 async fn download_from_omaha(client: &reqwest::Client) -> Result<()> {
     let url = omaha_fetch_url(client).await?;
-    tracing::info!("widevine: Omaha → downloading ZIP from {}", url);
+    tracing::info!(
+        "widevine: Omaha → downloading ZIP from {}",
+        frenchetv_core::redact::url(&url)
+    );
 
     let bytes = client
         .get(&url)

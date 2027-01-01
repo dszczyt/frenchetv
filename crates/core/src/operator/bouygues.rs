@@ -706,7 +706,10 @@ impl Operator for BouyguesOperator {
                 return Ok(parse_m3u(FALLBACK_M3U));
             }
             Err(e) => {
-                tracing::warn!("Bouygues: lineup network error: {} — using M3U fallback", e);
+                tracing::warn!(
+                    "Bouygues: lineup network error: {} — using M3U fallback",
+                    e.without_url()
+                );
                 return Ok(parse_m3u(FALLBACK_M3U));
             }
         };
@@ -740,9 +743,12 @@ impl Operator for BouyguesOperator {
         // which the UI treats as "session expired" and would log the user out.
         Err(OperatorError::UnexpectedResponse {
             status: 501,
-            body: "La lecture en direct Bouygues n'est pas disponible \
-                   (protection DRM/PFS non supportée)."
-                .into(),
+            // Same shape as an operator's refusal: errors print nothing else of a body.
+            body: json!({
+                "description": "La lecture en direct Bouygues n'est pas disponible \
+                                (protection DRM/PFS non supportée)."
+            })
+            .to_string(),
         })
     }
 

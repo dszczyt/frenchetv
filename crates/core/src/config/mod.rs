@@ -89,7 +89,7 @@ impl Config {
     fn migrate(&mut self) {
         if crate::epg::provider::RETIRED_FEED_URLS.contains(&self.epg.feed_url.as_str()) {
             tracing::info!(
-                old = %self.epg.feed_url,
+                old = %crate::redact::url(&self.epg.feed_url),
                 "EPG feed URL is retired; falling back to the current default"
             );
             self.epg.feed_url = crate::epg::provider::DEFAULT_FEED_URL.to_string();

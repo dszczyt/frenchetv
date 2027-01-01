@@ -120,11 +120,15 @@ impl MpvIpcPlayer {
                 };
                 match value.get("event").and_then(|e| e.as_str()) {
                     Some("seek") => tracing::warn!("mpv IPC: seek event"),
-                    Some("end-file") => tracing::warn!("mpv IPC: end-file event: {}", value),
+                    Some("end-file") => tracing::warn!(
+                        "mpv IPC: end-file event: reason={} error={}",
+                        value["reason"],
+                        value["file_error"]
+                    ),
                     Some(_) => {}
                     None => {
                         if value.get("error").and_then(|e| e.as_str()) != Some("success") {
-                            tracing::warn!("mpv IPC: command error: {}", value);
+                            tracing::warn!("mpv IPC: command error: {}", value["error"]);
                         }
                     }
                 }
