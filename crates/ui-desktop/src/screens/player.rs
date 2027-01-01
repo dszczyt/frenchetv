@@ -113,6 +113,10 @@ impl PlayerScreen {
         &self.channel.id
     }
 
+    pub fn is_playing(&self) -> bool {
+        self.state == PlayerState::Playing
+    }
+
     pub fn new(channel: Channel, egui_ctx: egui::Context, force_software: bool) -> Self {
         #[cfg(unix)]
         let player = if std::env::var_os("FRENCHETV_MPV_SUBPROCESS").is_some() {

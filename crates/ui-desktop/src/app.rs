@@ -4,6 +4,7 @@ use crate::screens::otp::OtpAction;
 use crate::screens::player::PlayerAction;
 use crate::screens::setup::SetupAction;
 use crate::screens::{OtpScreen, PlayerScreen, PushWaitScreen, RestoringScreen, SetupScreen};
+use frenchetv_core::last_channel;
 use frenchetv_core::preview::{Scheduler, SchedulerConfig};
 use frenchetv_core::session as keyring_session;
 use frenchetv_core::{
@@ -120,6 +121,12 @@ pub struct App {
     _drm_proxy: Option<Box<DrmProxy>>,
     /// Channel back to the auth task waiting for the user's one-time code.
     pending_otp: Option<tokio::sync::oneshot::Sender<String>>,
+    /// Reopen the last channel when the first channel list arrives. Once per
+    /// launch: an operator can answer a channel it refuses with "invalid
+    /// session", and reopening it after each login would never end.
+    reopen_last_channel: bool,
+    /// What `last_channel` holds, so it is written on a change and not per frame.
+    saved_channel: Option<String>,
 }
 
 impl App {
@@ -179,6 +186,8 @@ impl App {
             force_software_renderer,
             _drm_proxy: None,
             pending_otp: None,
+            reopen_last_channel: true,
+            saved_channel: None,
         };
 
         if let Some((kind, kind_str, username, token)) = restore {
@@ -703,9 +712,7 @@ impl App {
                 .build()
                 .unwrap_or_default();
             let provider = frenchetv_core::EpgProvider::new(client, feed_url, ttl);
-            let op = operator.lock().await;
-            let fetched = provider.fetch(op.as_ref(), &channels, 24).await;
-            drop(op);
+            let fetched = provider.fetch(&operator, &channels, 24).await;
             if !fetched.data.is_empty() {
                 let _ = tx.send(AsyncMsg::EpgOk(Box::new(fetched.data)));
                 ctx.request_repaint();
@@ -885,13 +892,21 @@ impl App {
                         }
                         tracing::info!("Session saved for {}:{}", kind_str, username);
                     }
+                    let last = std::mem::take(&mut self.reopen_last_channel)
+                        .then(|| last_channel::load(&kind_str))
+                        .flatten();
                     self.current_session = Some((kind_str, username));
                     self.start_fetch_logos(channels.clone());
                     self.start_fetch_epg(operator.clone(), channels.clone());
                     self.channels = channels.clone();
                     self.current_operator = Some(operator);
-                    self.screen = Screen::Guide(self.make_guide(channels));
-                    self.start_previews();
+                    let mut guide = self.make_guide(channels);
+                    let reopen = last.and_then(|id| guide.focus_channel(&id));
+                    self.screen = Screen::Guide(guide);
+                    match reopen {
+                        Some(channel) => self.enter_fullscreen(channel, None),
+                        None => self.start_previews(),
+                    }
                 }
                 AsyncMsg::ChannelsErr(err) => match &mut self.screen {
                     Screen::Setup(s) => {
@@ -1085,6 +1100,13 @@ impl eframe::App for App {
             Screen::Player(player) => {
                 let channels = self.channels.clone();
                 let current_id = player.channel.id.clone();
+                // Only once it plays: a channel that fails is not one to reopen.
+                if player.is_playing() && self.saved_channel.as_ref() != Some(&current_id) {
+                    if let Some((kind_str, _)) = &self.current_session {
+                        last_channel::save(kind_str, &current_id);
+                    }
+                    self.saved_channel = Some(current_id.clone());
+                }
                 match player.show(ctx) {
                     PlayerAction::Back => {
                         self._drm_proxy = None;
@@ -1099,6 +1121,7 @@ impl eframe::App for App {
                     PlayerAction::NextChannel => {
                         if let Some(idx) = channels.iter().position(|c| c.id == current_id) {
                             let next = channels[(idx + 1) % channels.len()].clone();
+                            player.switch_channel(next.clone());
                             self.start_resolve_stream(next);
                         }
                     }
@@ -1110,6 +1133,7 @@ impl eframe::App for App {
                                 } else {
                                     idx - 1
                                 };
+                                player.switch_channel(channels[prev].clone());
                                 self.start_resolve_stream(channels[prev].clone());
                             }
                         }
