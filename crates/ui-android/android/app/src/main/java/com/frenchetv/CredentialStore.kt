@@ -6,74 +6,95 @@ import android.os.Build
 import android.util.Log
 import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKey
+import java.security.KeyStore
 
 /**
- * Optional "remember me" storage for operator credentials.
+ * Encrypted key/value storage for the optional "remember me" login and for
+ * operator session tokens. What goes under which key is decided by the only
+ * caller, `credentials.rs`.
  *
- * The session token in `sessions.json` is deliberately plain (see
- * `core/src/session.rs`) — a token is cookie-equivalent and expires. A password
- * is neither, so it goes through EncryptedSharedPreferences, which seals its
- * contents with a key held in the AndroidKeyStore. The key material never
- * leaves the keystore, so the stored blob is useless if the file is lifted off
- * the device (via backup extraction, or off a rooted box).
+ * Values go through EncryptedSharedPreferences, which seals its contents with
+ * a key held in the AndroidKeyStore. The key material never leaves the
+ * keystore, so the stored blob is useless if the file is lifted off the device
+ * (via backup extraction, or off a rooted box).
  *
  * This is still "the app can decrypt the password on demand", which is what
  * remembering a password means. It protects the file at rest, not against a
  * compromised device.
  *
- * Requires API 23. minSdk is 21, so every entry point degrades to "not stored"
- * on older devices rather than failing — the setup screen hides the toggle in
- * that case.
+ * Requires API 23, and minSdk is 21: on older devices nothing is stored here.
+ *
+ * Synchronized because sessions are also cleared from a background thread.
+ * Writes use commit(), not apply(): "forgotten" has to mean gone from disk.
  */
 object CredentialStore {
     private const val TAG = "frenchetv"
     private const val FILE = "frenchetv_credentials"
-    private const val KEY_USERNAME = "username"
-    private const val KEY_PASSWORD = "password"
 
+    private var cached: SharedPreferences? = null
+
+    /** [context] is unused: every entry point called over JNI takes one. */
     @JvmStatic
-    fun isAvailable(): Boolean = Build.VERSION.SDK_INT >= Build.VERSION_CODES.M
+    fun isAvailable(@Suppress("UNUSED_PARAMETER") context: Context): Boolean = isSupported()
+
+    private fun isSupported(): Boolean = Build.VERSION.SDK_INT >= Build.VERSION_CODES.M
+
+    private fun open(context: Context): SharedPreferences {
+        val masterKey = MasterKey.Builder(context)
+            .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
+            .build()
+        val p = EncryptedSharedPreferences.create(
+            context,
+            FILE,
+            masterKey,
+            EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
+            EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM,
+        )
+        // Logins saved by versions that did not record the operator. Erased
+        // rather than attributed from config.toml, which could be wrong.
+        if (p.contains("password")) {
+            p.edit().remove("username").remove("password").commit()
+        }
+        return p
+    }
 
     private fun prefs(context: Context): SharedPreferences? {
-        if (!isAvailable()) return null
-        return try {
-            val masterKey = MasterKey.Builder(context)
-                .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
-                .build()
-            EncryptedSharedPreferences.create(
-                context,
-                FILE,
-                masterKey,
-                EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
-                EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM,
-            )
+        if (!isSupported()) return null
+        cached?.let { return it }
+        cached = try {
+            open(context)
         } catch (e: Exception) {
-            // A corrupted keystore entry (restored backup, cleared lock screen)
-            // makes this throw. Losing a remembered password is recoverable —
-            // crashing the app on launch is not.
-            Log.w(TAG, "CredentialStore unavailable: ${e.message}")
-            null
+            // A corrupted keystore entry makes this throw, and would on every
+            // launch from now on. The contents are unreadable either way, so
+            // start over: having to log in again is recoverable.
+            Log.w(TAG, "CredentialStore unreadable, resetting: ${e.message}")
+            try {
+                context.getSharedPreferences(FILE, Context.MODE_PRIVATE).edit().clear().commit()
+                KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+                    .deleteEntry(MasterKey.DEFAULT_MASTER_KEY_ALIAS)
+                open(context)
+            } catch (e: Exception) {
+                Log.w(TAG, "CredentialStore unavailable: ${e.message}")
+                null
+            }
         }
+        return cached
     }
 
+    /** False when the value could not be stored. */
     @JvmStatic
-    fun save(context: Context, username: String, password: String) {
-        val p = prefs(context) ?: return
-        p.edit().putString(KEY_USERNAME, username).putString(KEY_PASSWORD, password).apply()
-    }
+    @Synchronized
+    fun put(context: Context, key: String, value: String): Boolean =
+        prefs(context)?.edit()?.putString(key, value)?.commit() ?: false
 
-    /** Returns "username\npassword", or an empty string when nothing is stored. */
+    /** Empty when nothing is stored under [key]. */
     @JvmStatic
-    fun load(context: Context): String {
-        val p = prefs(context) ?: return ""
-        val u = p.getString(KEY_USERNAME, null) ?: return ""
-        val pw = p.getString(KEY_PASSWORD, null) ?: return ""
-        return "$u\n$pw"
-    }
+    @Synchronized
+    fun get(context: Context, key: String): String =
+        prefs(context)?.getString(key, null) ?: ""
 
     @JvmStatic
-    fun clear(context: Context) {
-        val p = prefs(context) ?: return
-        p.edit().remove(KEY_USERNAME).remove(KEY_PASSWORD).apply()
-    }
+    @Synchronized
+    fun remove(context: Context, key: String): Boolean =
+        prefs(context)?.edit()?.remove(key)?.commit() ?: false
 }
