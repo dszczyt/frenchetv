@@ -113,12 +113,50 @@ pub struct SetupScreen {
     /// Hidden entirely when the device cannot store credentials (API < 23).
     remember_available: bool,
     remember: bool,
+    /// The stored login, offered only while its own operator is selected.
+    saved: Option<SavedLogin>,
     method: AuthMethod,
 }
 
-#[derive(Debug)]
+/// A remembered login, tied to the operator it was typed for.
+#[derive(Clone, PartialEq, Eq)]
+#[cfg_attr(test, derive(Debug))]
+pub struct SavedLogin {
+    pub operator: OperatorKind,
+    pub username: String,
+    pub password: String,
+}
+
+impl SavedLogin {
+    /// Newline-separated: the on-screen keyboard cannot type one.
+    pub fn encode(&self) -> String {
+        format!(
+            "{}\n{}\n{}",
+            self.operator.config_str(),
+            self.username,
+            self.password
+        )
+    }
+
+    /// `None` for anything incomplete, or whose operator is not known: a
+    /// password must never be offered to an operator it may not belong to.
+    pub fn decode(blob: &str) -> Option<Self> {
+        let mut parts = blob.splitn(3, '\n');
+        let operator = OperatorKind::from_config_str(parts.next()?)?;
+        let username = parts.next().filter(|s| !s.is_empty())?.to_string();
+        let password = parts.next().filter(|s| !s.is_empty())?.to_string();
+        Some(Self {
+            operator,
+            username,
+            password,
+        })
+    }
+}
+
 pub enum SetupAction {
     None,
+    /// "Remember me" was just unticked: erase the stored login now.
+    ForgetLogin,
     StartAuth {
         operator: OperatorKind,
         username: String,
@@ -139,21 +177,38 @@ impl SetupScreen {
             keyboard: OnScreenKeyboard::new(),
             remember_available: false,
             remember: false,
+            saved: None,
             method: AuthMethod::Password,
         }
     }
 
     /// Start with credentials restored from the keystore. `remember` is on
     /// precisely when something was stored, so the toggle reflects reality.
-    pub fn with_saved(remember_available: bool, saved: Option<(String, String)>) -> Self {
+    pub fn with_saved(remember_available: bool, saved: Option<SavedLogin>) -> Self {
         let mut s = Self::new();
         s.remember_available = remember_available;
-        if let Some((u, p)) = saved {
-            s.username = u;
-            s.password = p;
-            s.remember = true;
-        }
+        s.remember = saved.is_some();
+        let own_card = saved.as_ref().and_then(|l| {
+            OperatorRegistry::all()
+                .iter()
+                .position(|k| *k == l.operator)
+        });
+        s.saved = saved;
+        s.select_operator(own_card.unwrap_or(0));
         s
+    }
+
+    /// Switch operator card. The fields never follow: a password typed or
+    /// saved for one operator must not be submitted to another.
+    fn select_operator(&mut self, idx: usize) {
+        self.selected_op_idx = idx;
+        let own = self
+            .saved
+            .as_ref()
+            .filter(|l| l.operator == OperatorRegistry::all()[idx]);
+        (self.username, self.password) = own
+            .map(|l| (l.username.clone(), l.password.clone()))
+            .unwrap_or_default();
     }
 
     /// Whether the selected operator offers app-based auth at all.
@@ -206,10 +261,10 @@ impl SetupScreen {
             match self.field_focus {
                 FieldFocus::OperatorCards => {
                     if right && self.selected_op_idx + 1 < op_count {
-                        self.selected_op_idx += 1;
+                        self.select_operator(self.selected_op_idx + 1);
                     }
                     if left && self.selected_op_idx > 0 {
-                        self.selected_op_idx -= 1;
+                        self.select_operator(self.selected_op_idx - 1);
                     }
                     if down {
                         self.field_focus = if self.method_available() {
@@ -285,6 +340,10 @@ impl SetupScreen {
                     }
                     if enter {
                         self.remember = !self.remember;
+                        if !self.remember {
+                            self.saved = None;
+                            action = SetupAction::ForgetLogin;
+                        }
                     }
                 }
                 FieldFocus::SubmitButton => {
@@ -794,5 +853,115 @@ mod tests {
             FieldFocus::Username
         };
         assert_eq!(s.field_focus, FieldFocus::Username);
+    }
+
+    /// Drive the real screen with one key press, as a remote would.
+    fn press(s: &mut SetupScreen, key: Key) -> SetupAction {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(960.0, 540.0),
+            )),
+            events: vec![egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+        let mut action = SetupAction::None;
+        let _ = egui::Context::default().run(input, |ctx| action = s.show(ctx));
+        action
+    }
+
+    /// Submit the form as it stands; what would be sent, and to whom.
+    fn submit(s: &mut SetupScreen) -> Option<(OperatorKind, String, String)> {
+        s.field_focus = FieldFocus::SubmitButton;
+        let action = press(s, Key::Enter);
+        s.field_focus = FieldFocus::OperatorCards;
+        s.set_loading(false);
+        match action {
+            SetupAction::StartAuth {
+                operator,
+                username,
+                password,
+                ..
+            } => Some((operator, username, password)),
+            _ => None,
+        }
+    }
+
+    fn saved(operator: OperatorKind) -> SavedLogin {
+        SavedLogin {
+            operator,
+            username: "user@example.com".into(),
+            password: "s3cret".into(),
+        }
+    }
+
+    #[test]
+    fn saved_password_only_goes_to_the_operator_it_belongs_to() {
+        let sent = |op| Some((op, "user@example.com".to_string(), "s3cret".to_string()));
+        for (own, away, back) in [
+            (OperatorKind::Orange, Key::ArrowRight, Key::ArrowLeft),
+            (OperatorKind::Bouygues, Key::ArrowLeft, Key::ArrowRight),
+        ] {
+            let mut s = SetupScreen::with_saved(true, Some(saved(own.clone())));
+            assert_eq!(submit(&mut s), sent(own.clone()));
+
+            press(&mut s, away);
+            assert_eq!(submit(&mut s), None, "{own:?} login offered elsewhere");
+
+            press(&mut s, back);
+            assert_eq!(submit(&mut s), sent(own));
+        }
+    }
+
+    #[test]
+    fn typed_password_does_not_follow_to_another_operator() {
+        let mut s = SetupScreen::with_saved(true, None);
+        s.username = "user@example.com".into();
+        s.password = "typed".into();
+
+        press(&mut s, Key::ArrowRight);
+        assert_eq!(submit(&mut s), None);
+    }
+
+    #[test]
+    fn unticking_remember_me_forgets_the_saved_login_at_once() {
+        let mut s = SetupScreen::with_saved(true, Some(saved(OperatorKind::Orange)));
+        s.field_focus = FieldFocus::Remember;
+        assert!(matches!(
+            press(&mut s, Key::Enter),
+            SetupAction::ForgetLogin
+        ));
+
+        // Nor does the screen itself keep a copy to offer again.
+        s.field_focus = FieldFocus::OperatorCards;
+        press(&mut s, Key::ArrowRight);
+        press(&mut s, Key::ArrowLeft);
+        assert_eq!(submit(&mut s), None);
+
+        // Ticking it back stores nothing until a login succeeds.
+        s.field_focus = FieldFocus::Remember;
+        assert!(matches!(press(&mut s, Key::Enter), SetupAction::None));
+    }
+
+    #[test]
+    fn stored_login_without_a_usable_operator_is_not_restored() {
+        let login = saved(OperatorKind::Bouygues);
+        assert_eq!(SavedLogin::decode(&login.encode()), Some(login));
+
+        for blob in [
+            "",
+            "user@example.com\ns3cret",
+            "unknown\nuser@example.com\ns3cret",
+            "orange\nuser@example.com\n",
+            "orange\n\ns3cret",
+        ] {
+            assert_eq!(SavedLogin::decode(blob), None, "{blob:?}");
+        }
     }
 }

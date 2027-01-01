@@ -59,5 +59,8 @@ mod app;
 mod credentials;
 #[cfg(target_os = "android")]
 mod player;
-#[cfg(target_os = "android")]
+// Also built for host tests: the screens are plain egui, and gating them to
+// Android meant `cargo test` never ran a single one of their tests.
+#[cfg(any(target_os = "android", test))]
+#[cfg_attr(not(target_os = "android"), allow(dead_code, unused_imports))]
 mod screens;

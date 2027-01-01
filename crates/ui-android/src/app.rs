@@ -1,8 +1,7 @@
 use crate::screens::player::PlayerAction;
-use crate::screens::setup::{AuthMethod, SetupAction};
+use crate::screens::setup::{AuthMethod, SavedLogin, SetupAction};
 use crate::screens::{PlayerScreen, SetupScreen};
 use android_activity::AndroidApp;
-use frenchetv_core::session as session_store;
 use frenchetv_core::{
     AuthPhase, Channel, Config, OperatorError, OperatorKind, OperatorRegistry, StreamUrl,
 };
@@ -110,7 +109,7 @@ pub struct App {
     pending_channel: Option<Channel>,
     /// Credentials to persist once auth succeeds. Held rather than written at
     /// submit time so a rejected password is never stored.
-    pending_credentials: Option<(String, String)>,
+    pending_credentials: Option<SavedLogin>,
     logos: LogoCache,
     /// TTL (hours) for the on-disk logo cache — from `Config.cache.logo_ttl_hours`.
     logo_ttl_hours: u32,
@@ -144,7 +143,8 @@ impl App {
         let logo_ttl_hours = config.cache.logo_ttl_hours;
 
         let remember_available = crate::credentials::is_available(&android_app);
-        let saved = crate::credentials::load(&android_app).map(|c| (c.username, c.password));
+        let saved = crate::credentials::load_login(&android_app);
+        crate::credentials::migrate_plain_sessions(&android_app);
 
         let app = Self {
             screen: Screen::Setup(SetupScreen::with_saved(remember_available, saved)),
@@ -168,7 +168,9 @@ impl App {
         let username = config.operator.username.clone();
         if !kind_str.is_empty() && !username.is_empty() {
             if let Some(kind) = OperatorKind::from_config_str(&kind_str) {
-                if let Some(token) = session_store::load_session(&kind_str, &username) {
+                if let Some(token) =
+                    crate::credentials::load_session(&app.android_app, &kind_str, &username)
+                {
                     app.start_restore_session(kind, kind_str, username, token);
                 }
             }
@@ -269,11 +271,12 @@ impl App {
     ) {
         let tx = self.tx.clone();
         let ctx = self.egui_ctx.clone();
+        let android_app = self.android_app.clone();
         self.rt.spawn(async move {
             let mut op = OperatorRegistry::build(&kind);
             if let Err(e) = op.restore_session(&token).await {
                 log::info!("Session restore failed ({}); showing setup screen", e);
-                session_store::clear_session(&kind_str, &username);
+                crate::credentials::clear_session(&android_app, &kind_str, &username);
                 ctx.request_repaint();
                 return;
             }
@@ -460,7 +463,7 @@ impl App {
     /// not mean retyping an email address on a D-pad.
     fn fresh_setup_screen(&self) -> SetupScreen {
         let available = crate::credentials::is_available(&self.android_app);
-        let saved = crate::credentials::load(&self.android_app).map(|c| (c.username, c.password));
+        let saved = crate::credentials::load_login(&self.android_app);
         SetupScreen::with_saved(available, saved)
     }
 
@@ -493,7 +496,12 @@ impl App {
                     username,
                 } => {
                     if let Some(ref token) = session_token {
-                        session_store::save_session(&kind_str, &username, token);
+                        crate::credentials::save_session(
+                            &self.android_app,
+                            &kind_str,
+                            &username,
+                            token,
+                        );
                         let mut cfg = Config::load().unwrap_or_default();
                         cfg.operator.kind = kind_str.clone();
                         cfg.operator.username = username.clone();
@@ -501,8 +509,8 @@ impl App {
                             log::warn!("Failed to save config: {}", e);
                         }
                     }
-                    if let Some((u, p)) = self.pending_credentials.take() {
-                        crate::credentials::save(&self.android_app, &u, &p);
+                    if let Some(login) = self.pending_credentials.take() {
+                        crate::credentials::save_login(&self.android_app, &login);
                     }
                     self.current_session = Some((kind_str, username));
                     self.start_fetch_logos(channels.clone());
@@ -536,7 +544,7 @@ impl App {
                 AsyncMsg::SessionExpired => {
                     log::info!("Session expired — clearing credentials, returning to setup");
                     if let Some((kind_str, username)) = self.current_session.take() {
-                        session_store::clear_session(&kind_str, &username);
+                        crate::credentials::clear_session(&self.android_app, &kind_str, &username);
                     }
                     self.current_operator = None;
                     self.channels = Vec::new();
@@ -562,20 +570,33 @@ impl eframe::App for App {
         match &mut self.screen {
             Screen::Setup(setup) => {
                 let remember = setup.remember_requested();
-                if let SetupAction::StartAuth {
-                    operator,
-                    username,
-                    password,
-                    method,
-                } = setup.show(ctx)
-                {
-                    self.pending_credentials = if remember {
-                        Some((username.clone(), password.clone()))
-                    } else {
-                        crate::credentials::clear(&self.android_app);
-                        None
-                    };
-                    self.start_auth(operator, username, password, method);
+                match setup.show(ctx) {
+                    SetupAction::StartAuth {
+                        operator,
+                        username,
+                        password,
+                        method,
+                    } => {
+                        if !remember {
+                            crate::credentials::clear_login(&self.android_app);
+                        }
+                        // App auth submits with the fields empty: nothing to
+                        // remember, and no reason to overwrite what is.
+                        let typed = !username.is_empty() && !password.is_empty();
+                        self.pending_credentials = (remember && typed).then(|| SavedLogin {
+                            operator: operator.clone(),
+                            username: username.clone(),
+                            password: password.clone(),
+                        });
+                        self.start_auth(operator, username, password, method);
+                    }
+                    SetupAction::ForgetLogin => {
+                        // A login may be in flight; it must not store the
+                        // password again when it succeeds.
+                        self.pending_credentials = None;
+                        crate::credentials::clear_login(&self.android_app);
+                    }
+                    SetupAction::None => {}
                 }
             }
             Screen::PushWait(pw) => {

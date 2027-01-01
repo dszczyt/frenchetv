@@ -11,6 +11,10 @@ crate-type = ["cdylib"]
 frenchetv-core = { path = "../core" }
 ui-shared = { path = "../ui-shared" }
 
+# Lets the screen tests run on the host, where the block below does not apply.
+[dev-dependencies]
+egui = "0.30"
+
 [target.'cfg(target_os = "android")'.dependencies]
 # "glow" (GLES) rather than "wgpu": broader driver compatibility on the cheap
 # Android TV boxes / Fire TV Sticks this app targets, some of which have poor
