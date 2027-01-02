@@ -741,7 +741,7 @@ impl eframe::App for App {
                             text_prompt::Poll::Failed => setup.finish_edit(None),
                         }
                     }
-                    SetupAction::StartPairing { .. } => {
+                    SetupAction::StartPairing => {
                         self.start_pairing();
                     }
                     SetupAction::None => {}

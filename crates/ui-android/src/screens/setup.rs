@@ -170,10 +170,9 @@ pub enum SetupAction {
         method: AuthMethod,
     },
     /// Bouygues on a TV cannot run the web PFS login, so selecting it starts
-    /// companion pairing (receive a KS from a desktop/phone) instead.
-    StartPairing {
-        operator: OperatorKind,
-    },
+    /// companion pairing (receive a KS from a desktop/phone) instead. Only
+    /// Bouygues pairs, so the operator is implicit.
+    StartPairing,
 }
 
 impl SetupScreen {
@@ -322,9 +321,7 @@ impl SetupScreen {
                         if matches!(operators[self.selected_op_idx], OperatorKind::Bouygues)
                             && !self.loading
                         {
-                            action = SetupAction::StartPairing {
-                                operator: OperatorKind::Bouygues,
-                            };
+                            action = SetupAction::StartPairing;
                             self.set_loading(true);
                         } else {
                             self.error_message = None;
