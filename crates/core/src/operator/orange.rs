@@ -16,8 +16,9 @@ const FALLBACK_M3U: &str = include_str!("../../../../assets/channels/orange.m3u"
 /// Infer a channel category from the channel name.
 ///
 /// Orange's channel list API does not include a category field, so we derive
-/// the category from known French channel names / keyword patterns.
-fn category_from_name(name: &str) -> ChannelCategory {
+/// the category from known French channel names / keyword patterns. Bouygues
+/// uses it too, for the genres that say nothing about a channel's content.
+pub(super) fn category_from_name(name: &str) -> ChannelCategory {
     let n = name.to_lowercase();
 
     // ── Info / News ──────────────────────────────────────────────────────────
@@ -26,6 +27,7 @@ fn category_from_name(name: &str) -> ChannelCategory {
         || n == "cnews"
         || n == "lci"
         || n == "france info"
+        || n == "franceinfo"
         || n.starts_with("france 24")
         || n == "euronews"
         || n.contains("météo")

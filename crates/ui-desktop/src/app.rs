@@ -57,12 +57,25 @@ enum AsyncMsg {
     },
     /// A 401/403 was received after login — session is invalid, must re-authenticate.
     SessionExpired,
+    /// Bouygues KS missing/expired while resolving — re-run the WebView login,
+    /// then retry this channel. Single-flighted by `App::btv_refreshing`.
+    BtvSessionExpired {
+        channel: Box<Channel>,
+    },
+    /// The B.tv re-login finished. `ok` → retry `channel`; else show `err`.
+    BtvRefreshDone {
+        ok: bool,
+        err: Option<String>,
+        channel: Box<Channel>,
+    },
     /// Background Widevine CDM download finished.
     WidevineDone,
     /// Background Widevine CDM download failed.
     WidevineErr(String),
     /// Schedule data arrived. Best-effort: the guide works without it.
     EpgOk(Box<frenchetv_core::EpgData>),
+    /// A companion KS push to a TV finished — the message to show the user.
+    PairResult(String),
 }
 
 enum Screen {
@@ -121,6 +134,13 @@ pub struct App {
     focus_since: Option<(String, std::time::Instant)>,
     /// TTL (hours) for the on-disk logo cache — from `Config.cache.logo_ttl_hours`.
     logo_ttl_hours: u32,
+    /// Single-flight guard for the B.tv re-login: guide previews and the player
+    /// can all hit an expired KS at once, but only one login window should open.
+    btv_refreshing: bool,
+    /// Companion pairing: the `ip:port` of a TV to push the B.tv KS to, and the
+    /// last status line to show under the pairing window.
+    pair_tv_addr: String,
+    pair_status: String,
     tx: mpsc::SyncSender<AsyncMsg>,
     rx: mpsc::Receiver<AsyncMsg>,
     rt: tokio::runtime::Runtime,
@@ -165,8 +185,21 @@ impl App {
                     .map(|token| (kind, kind_str.clone(), username.clone(), token))
             });
 
+        // Webview-login operators (Bouygues) keep no keyring token; they are
+        // restored when their KS store exists — the WebView cookies re-mint a
+        // fresh KS silently if it has expired.
+        let webview_restore = restore
+            .is_none()
+            .then(|| OperatorKind::from_config_str(&kind_str))
+            .flatten()
+            .filter(|kind| kind.uses_webview_login())
+            .filter(|_| {
+                frenchetv_core::operator::bouygues::subscriber_ks_path()
+                    .is_some_and(|p| p.is_file())
+            });
+
         let app = Self {
-            screen: if restore.is_some() {
+            screen: if restore.is_some() || webview_restore.is_some() {
                 Screen::Restoring(RestoringScreen::new())
             } else {
                 Screen::Setup(SetupScreen::new())
@@ -185,6 +218,9 @@ impl App {
             stream_generation: 0,
             focus_since: None,
             logo_ttl_hours,
+            btv_refreshing: false,
+            pair_tv_addr: String::new(),
+            pair_status: String::new(),
             tx,
             rx,
             rt,
@@ -198,6 +234,8 @@ impl App {
 
         if let Some((kind, kind_str, username, token)) = restore {
             app.start_restore_session(kind, kind_str, username, token);
+        } else if let Some(kind) = webview_restore {
+            app.start_webview_login(kind, false);
         }
 
         // Download Widevine CDM in the background if not already present.
@@ -423,6 +461,73 @@ impl App {
         });
     }
 
+    /// Sign in through the operator's embedded WebView (Bouygues), then fetch
+    /// channels. The helper opens its own window and blocks, so it runs on a
+    /// blocking thread; on success the rebuilt operator reads the fresh KS.
+    fn start_webview_login(&self, kind: OperatorKind, login: bool) {
+        let tx = self.tx.clone();
+        let ctx = self.egui_ctx.clone();
+        let kind_str = kind.config_str().to_string();
+        self.rt.spawn(async move {
+            // On restore (`login` false) the KS store already exists; skip the
+            // window and go straight to the channel list (it uses the anonymous
+            // KS, and playback refreshes the subscriber KS on demand).
+            if login {
+                match tokio::task::spawn_blocking(|| crate::btv_login::run(false)).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => {
+                        let _ = tx.send(AsyncMsg::AuthErr(e));
+                        ctx.request_repaint();
+                        return;
+                    }
+                    Err(e) => {
+                        let _ = tx.send(AsyncMsg::AuthErr(e.to_string()));
+                        ctx.request_repaint();
+                        return;
+                    }
+                }
+            }
+            let op = OperatorRegistry::build(&kind);
+            match op.fetch_channels().await {
+                Ok(channels) => {
+                    let _ = tx.send(AsyncMsg::ChannelsOk {
+                        channels,
+                        operator: Arc::new(TokioMutex::new(op)),
+                        session_token: None,
+                        kind_str,
+                        username: String::new(),
+                    });
+                }
+                Err(e) => {
+                    let _ = tx.send(AsyncMsg::ChannelsErr(e.to_string()));
+                }
+            }
+            ctx.request_repaint();
+        });
+    }
+
+    /// Re-run the B.tv WebView login (refresh mode, so the stale KS is rejected)
+    /// and report back so the failed channel can be retried. Silent when the
+    /// WebView cookies are still good; shows the login otherwise.
+    fn start_btv_refresh(&self, channel: Channel) {
+        let tx = self.tx.clone();
+        let ctx = self.egui_ctx.clone();
+        self.rt.spawn(async move {
+            let (ok, err) = match tokio::task::spawn_blocking(|| crate::btv_login::run(true)).await
+            {
+                Ok(Ok(())) => (true, None),
+                Ok(Err(e)) => (false, Some(e)),
+                Err(e) => (false, Some(e.to_string())),
+            };
+            let _ = tx.send(AsyncMsg::BtvRefreshDone {
+                ok,
+                err,
+                channel: Box::new(channel),
+            });
+            ctx.request_repaint();
+        });
+    }
+
     /// Resolve for the player on screen, superseding any request still in flight.
     fn start_resolve_stream(&mut self, channel: Channel) {
         self.stream_generation = self.stream_generation.wrapping_add(1);
@@ -451,6 +556,14 @@ impl App {
                 Err(OperatorError::InvalidCredentials) => {
                     tracing::warn!("resolve_stream: 401/403 → SessionExpired");
                     let _ = tx.send(AsyncMsg::SessionExpired);
+                }
+                Err(OperatorError::SessionExpired(_)) => {
+                    // Bouygues KS missing/expired/rejected — re-run the WebView
+                    // login (silent via persisted cookies) and retry this channel.
+                    tracing::info!("resolve_stream: B.tv session expired → refresh");
+                    let _ = tx.send(AsyncMsg::BtvSessionExpired {
+                        channel: Box::new(channel),
+                    });
                 }
                 Err(e) => {
                     // Print full source chain to expose the root transport error.
@@ -834,6 +947,100 @@ impl App {
         guide
     }
 
+    /// Floating window on the setup screen to hand this desktop's B.tv KS to a
+    /// Fire TV on the LAN — the TV cannot mint the KS itself (no usable
+    /// SharedArrayBuffer in its WebView), so the desktop, which just logged in,
+    /// pushes it. Either push straight to the address the TV shows, or copy the
+    /// KS and paste it into the TV's pairing form from a phone browser.
+    fn show_pairing_window(&mut self, ctx: &egui::Context) {
+        let ks_ready = frenchetv_core::operator::bouygues::subscriber_ks_path()
+            .map(|p| p.exists())
+            .unwrap_or(false);
+        egui::Window::new("Appairer une Fire TV")
+            .collapsible(true)
+            .resizable(false)
+            .default_open(false)
+            .anchor(egui::Align2::RIGHT_TOP, [-12.0, 12.0])
+            .show(ctx, |ui| {
+                if !ks_ready {
+                    ui.label(
+                        "Connecte-toi à B.tv d'abord : le KS sera alors disponible à envoyer.",
+                    );
+                }
+                ui.label(
+                    "Sur la Fire TV : Bouygues → Appairage. Saisis ici l'adresse complète \
+                     affichée, code compris (ip:port/code).",
+                );
+                ui.horizontal(|ui| {
+                    ui.label("TV :");
+                    ui.text_edit_singleline(&mut self.pair_tv_addr);
+                });
+                ui.horizontal(|ui| {
+                    let can_send = ks_ready && !self.pair_tv_addr.trim().is_empty();
+                    if ui
+                        .add_enabled(can_send, egui::Button::new("Envoyer le KS"))
+                        .clicked()
+                    {
+                        let addr = self.pair_tv_addr.trim().to_string();
+                        self.pair_status = format!("Envoi vers {addr}…");
+                        self.start_pair_push(addr);
+                    }
+                    if ui
+                        .add_enabled(ks_ready, egui::Button::new("Copier le KS"))
+                        .clicked()
+                    {
+                        if let Some(ks) = frenchetv_core::operator::bouygues::subscriber_ks_path()
+                            .and_then(|p| std::fs::read_to_string(p).ok())
+                        {
+                            ui.ctx().copy_text(ks.trim().to_string());
+                            self.pair_status =
+                                "KS copié — colle-le dans le formulaire du téléphone.".into();
+                        }
+                    }
+                });
+                if !self.pair_status.is_empty() {
+                    ui.label(&self.pair_status);
+                }
+            });
+    }
+
+    /// POST the stored B.tv KS to a TV's pairing listener, reporting the
+    /// outcome back through [`AsyncMsg::PairResult`].
+    fn start_pair_push(&self, addr: String) {
+        let tx = self.tx.clone();
+        let ctx = self.egui_ctx.clone();
+        let ks = match frenchetv_core::operator::bouygues::subscriber_ks_path()
+            .and_then(|p| std::fs::read_to_string(p).ok())
+        {
+            Some(k) => k.trim().to_string(),
+            None => {
+                let _ = tx.send(AsyncMsg::PairResult(
+                    "Aucun KS à envoyer : connecte-toi d'abord.".into(),
+                ));
+                return;
+            }
+        };
+        self.rt.spawn(async move {
+            let url = format!("http://{addr}");
+            // No redirects and no proxy: the KS is a credential, so it must go
+            // straight to the paired device, never to a redirect target or an
+            // ambient HTTP proxy.
+            let client = reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .no_proxy()
+                .timeout(std::time::Duration::from_secs(8))
+                .build()
+                .unwrap_or_else(|_| reqwest::Client::new());
+            let msg = match client.post(&url).body(ks).send().await {
+                Ok(r) if r.status().is_success() => format!("KS envoyé à {addr} ✔"),
+                Ok(r) => format!("Refusé par {addr} : HTTP {}", r.status().as_u16()),
+                Err(e) => format!("Échec vers {addr} : {e}"),
+            };
+            let _ = tx.send(AsyncMsg::PairResult(msg));
+            ctx.request_repaint();
+        });
+    }
+
     fn drain_async_messages(&mut self, ctx: &egui::Context) {
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
@@ -863,6 +1070,8 @@ impl App {
                     kind_str,
                     username,
                 } => {
+                    let webview_login = OperatorKind::from_config_str(&kind_str)
+                        .is_some_and(|k| k.uses_webview_login());
                     if let Some(ref token) = session_token {
                         keyring_session::save_session(&kind_str, &username, token);
                         let mut cfg = Config::load().unwrap_or_default();
@@ -872,6 +1081,16 @@ impl App {
                             tracing::warn!("Failed to save config: {}", e);
                         }
                         tracing::info!("Session saved for {}", kind_str);
+                    } else if webview_login {
+                        // No keyring token; persist just the operator so the next
+                        // launch restores via the KS store (see `App::new`).
+                        let mut cfg = Config::load().unwrap_or_default();
+                        cfg.operator.kind = kind_str.clone();
+                        cfg.operator.username = String::new();
+                        if let Err(e) = cfg.save() {
+                            tracing::warn!("Failed to save config: {}", e);
+                        }
+                        tracing::info!("B.tv session saved (WebView login)");
                     }
                     let last = std::mem::take(&mut self.reopen_last_channel)
                         .then(|| last_channel::load(&kind_str))
@@ -958,6 +1177,9 @@ impl App {
                         guide.set_epg(self.epg.clone());
                     }
                 }
+                AsyncMsg::PairResult(msg) => {
+                    self.pair_status = msg;
+                }
                 AsyncMsg::SessionExpired => {
                     tracing::info!("Session expired — clearing credentials, returning to setup");
                     if let Some((kind_str, username)) = self.current_session.take() {
@@ -971,6 +1193,27 @@ impl App {
                     let mut s = SetupScreen::new();
                     s.set_error("Session expirée. Veuillez vous reconnecter.".to_string());
                     self.screen = Screen::Setup(s);
+                }
+                AsyncMsg::BtvSessionExpired { channel } => {
+                    // Single-flight: the first expiry opens the login; the many
+                    // others that arrive together (previews + player) are dropped.
+                    if !self.btv_refreshing {
+                        self.btv_refreshing = true;
+                        self.start_btv_refresh(*channel);
+                    }
+                }
+                AsyncMsg::BtvRefreshDone { ok, err, channel } => {
+                    self.btv_refreshing = false;
+                    if ok {
+                        // The operator reads the KS fresh, so just resolve again.
+                        self.start_resolve_stream(*channel);
+                    } else if let Some(player) =
+                        Self::target_player(&mut self.screen, &mut self.live)
+                    {
+                        player.set_error(
+                            &err.unwrap_or_else(|| "Reconnexion à B.tv impossible.".to_string()),
+                        );
+                    }
                 }
                 AsyncMsg::WidevineDone => {
                     // CDM is now on disk; mpv will pick it up on next play().
@@ -1014,21 +1257,35 @@ impl eframe::App for App {
             self.enter_fullscreen(*channel, from_rect);
         }
 
+        // On Setup (before login) and on any later screen once a KS exists to
+        // push — after B.tv login the app leaves Setup, so gating on Setup alone
+        // hid the window exactly when the KS became available.
+        if matches!(self.screen, Screen::Setup(_))
+            || frenchetv_core::operator::bouygues::subscriber_ks_path()
+                .map(|p| p.exists())
+                .unwrap_or(false)
+        {
+            self.show_pairing_window(ctx);
+        }
+
         match &mut self.screen {
             Screen::Restoring(restoring) => {
                 restoring.show(ctx);
             }
-            Screen::Setup(setup) => {
-                if let SetupAction::StartAuth {
+            Screen::Setup(setup) => match setup.show(ctx) {
+                SetupAction::StartAuth {
                     operator,
                     username,
                     password,
                     extra,
-                } = setup.show(ctx)
-                {
+                } => {
                     self.start_auth(operator, username, password, extra);
                 }
-            }
+                SetupAction::StartWebviewLogin { operator } => {
+                    self.start_webview_login(operator, true);
+                }
+                SetupAction::None => {}
+            },
             Screen::PushWait(pw) => {
                 pw.show(ctx);
             }

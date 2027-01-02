@@ -169,6 +169,10 @@ pub enum SetupAction {
         password: String,
         method: AuthMethod,
     },
+    /// Bouygues on a TV cannot run the web PFS login, so selecting it starts
+    /// companion pairing (receive a KS from a desktop/phone) instead. Only
+    /// Bouygues pairs, so the operator is implicit.
+    StartPairing,
 }
 
 impl SetupScreen {
@@ -311,7 +315,17 @@ impl SetupScreen {
                         };
                     }
                     if enter {
-                        self.error_message = None;
+                        // Bouygues has no TV login form (its web PFS login needs a
+                        // SharedArrayBuffer the system WebView won't grant), so
+                        // selecting it goes straight to companion pairing.
+                        if matches!(operators[self.selected_op_idx], OperatorKind::Bouygues)
+                            && !self.loading
+                        {
+                            action = SetupAction::StartPairing;
+                            self.set_loading(true);
+                        } else {
+                            self.error_message = None;
+                        }
                     }
                 }
                 FieldFocus::Method => {

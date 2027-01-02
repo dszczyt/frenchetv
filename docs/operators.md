@@ -65,44 +65,110 @@ without the password, which is never persisted, and OTP is interactive).
 > including the SMS OTP. A trusted-device cookie (`MFATRUSTED`) is set, so repeat
 > logins may skip the OTP.
 
-### Channel list: implemented (Kaltura). Playback: blocked by the PFS WASM.
+### Channel list: implemented (Kaltura). Playback: works, given a subscriber KS.
 
 The old 2020 endpoints are dead (`list-chaines.json` / the get-url Lambda). The
 current B.tv stack is a **Kaltura OTT** backend (partner `3199`); the channel
-list is reachable, but live *playback* is gated by a **PFS security WASM module**.
+list is public, but live *playback* is gated by a **PFS security WASM module**.
 
 **Channel list — works (`fetch_channels`):**
 1. `POST api.bgp1.ott.kaltura.com/api_v3/service/ottUser/action/anonymousLogin`
    `{partnerId:3199}` → `result.ks` (an **anonymous** Kaltura session — no user
    credentials needed; the lineup is not behind the PFS credential).
 2. `GET cache.bgp1.ott.kaltura.com/api_v3/service/lineup/action/get/partnerid/3199`
-   with `Authorization: Bearer <ks>` → `result.objects[]` (~444 channels). Each:
-   `id` (Kaltura asset id), `description` (name), `externalId`, `lcn` (channel
-   number), `images[]` (logos). Falls back to the static M3U on any failure.
+   with `Authorization: Bearer <ks>` → `result.objects[]` (452 channels on
+   2027-01-01). Each: `id` (Kaltura asset id), `name`, `externalId`, `lcn`
+   (channel number), `images[]` (logos, in no fixed order; `PIC_SQUARE_DARK` is
+   the one for dark backgrounds), `tags.genre.objects[0].value` (category).
+   `description` is **not** a name: it differs from `name` on 63 channels, often
+   with a slogan. Falls back to the static M3U on any failure.
 
-**Playback — NOT implemented (blocked):**
-- `POST api.bgp1.ott.kaltura.com/api_v3/service/asset/action/getPlaybackContext`
-  `{assetId:<lineup id>, assetType:"media", contextDataParams:{context:"PLAYBACK",
-  adapterData:{playbackType:"LIVE"}}, ks:<KS>}` → `result.sources[].url =
-  https://bt-api-int.bouyguestelecom.fr/api/sessions/v1/bpk-tv/<key>/dash_cenc/index.mpd`
-  plus `drm[]` (Widevine/PlayReady CENC + license JWT); license POSTed to
-  `https://bt-api-int.bouyguestelecom.fr/api/licenses/v1/widevine`. Widevine DRM
-  DASH → would reuse the Orange proxy (`crates/ui-desktop/src/drm/`).
-- BUT `getPlaybackContext` needs a **user-entitled** KS, and the
-  `bt-api-int` gateway uses `Authorization: Basic base64(<32-char id>:<16-char
-  secret>)`. Neither the entitled KS nor that Basic credential is produced by any
-  documented HTTP call — the web app's `/tv-direct/wasm/wasm_comm_module.wasm` (a
-  **4.3 MB C++/OpenSSL "PFS" security module**: exports `pfsproxy_getTokenState`,
-  `pfsproxy_resetToken`; talks to `iptv.pfs.bouyguesbox.fr`) derives them
-  client-side. Porting it is impractical and fragile (anti-piracy; changes on
-  their updates). So a native lightweight client can list channels but cannot
-  resolve a playable live stream. Revisiting playback needs a runtime browser/WASM
-  bridge.
+**Playback — implemented (`resolve_stream`), with the subscriber KS obtained by
+the app itself through an embedded-WebView login (see below):**
 
-> **How this was mapped:** a Playwright-driven instrumented Chrome (system
-> `google-chrome-stable`, headed) captured the authenticated session's XHR/fetch
-> traffic while a real user completed login + OTP. No credentials or tokens are
-> stored in the repo. Unit tests exercise the auth flow against `wiremock` mocks.
+The KS is read from `btv-ks.txt` in the config dir, written by the `btv-login`
+helper after a B.tv web login; `FRENCHETV_BOUYGUES_KS_FILE` still points a run at
+an alternate file for diagnostics. Without a KS, `resolve_stream` reports that
+playback is unavailable. With one, the desktop app played TF1 through its own
+Widevine module on 2027-01-01. The chain is plain HTTP, also checked that day up to a license
+answering 200 on France 2, Arte, M6, BFM TV, LCP and CANAL+ (beIN SPORTS 1,
+outside the test subscription, gave `NotEntitled`):
+1. `POST api.bgp1.ott.kaltura.com/api_v3/service/asset/action/getPlaybackContext`
+   `{assetId:<lineup id>, assetType:"media", contextDataParams:{assetFileIds:
+   <mediaFiles[].id>, context:"PLAYBACK", urlType:"DIRECT", adapterData:
+   {playbackType:{objectType:"KalturaStringValue", value:"LIVE"}}}, ks:<KS>}`,
+   for the file of type `LIVE_OTT_DASH_HD`, else `LIVE_OTT_DASH_SD` →
+   `result.sources[]` with `url` (`https://bt-api-int.bouyguestelecom.fr/api/
+   sessions/v1/bpk-tv/<key>/dash_cenc/index.mpd`) and `drm[]`, whose
+   `WIDEVINE_CENC` entry carries a JWT in `data`.
+2. `GET` that manifest with `drm_jwt: <JWT>` and `accept: application/json`, plus
+   `?network=IN&uid=&apn=&imei=&minrate=1000000&maxrate=4000000&rateshaping=40000000&bk-ml=1`
+   (empty values included). Without either header, the query or a `User-Agent`
+   (any value), the gateway answers 400 "Missing mandatory parameters". The
+   license endpoint also wants a `User-Agent`. The manifest redirects (307) to
+   `*.cdn.bouygtel.fr`; init segments there need no header. Video is encrypted,
+   audio is clear.
+3. `POST https://bt-api-int.bouyguestelecom.fr/api/licenses/v1/widevine` with the
+   raw Widevine challenge, the same `drm_jwt`, `accept: application/octet-stream`
+   and the matching `content-type`. In the 2026-05-31 capture the JWT lived 120 s.
+
+Neither 2 nor 3 sends `Authorization: Basic`; that header is only on the
+account and device endpoints. This contradicts the static-Basic premise of
+`docs/superpowers/plans/2026-05-31-bouygues-native-playback.md`: do not
+implement that plan as written.
+
+The KS cannot be minted from credentials. An anonymous KS is refused
+(`NotEntitled`, checked 2027-01-01 on TF1 and France 2). `ottUser/login` with the
+account email + password is rejected (error 1011). On the web the subscriber KS
+stays inside `/tv-direct/wasm/wasm_comm_module.wasm`, a 4.3 MB C++/OpenSSL "PFS"
+security module, which mints it over a forward-secret, device-attested channel
+and adds it to outgoing requests: it is not in `localStorage`, and no captured
+HTTP response carries it. rstv does not reimplement that module — it runs it.
+
+**How the app gets the KS — the `btv-login` helper.** A separate desktop binary
+(crate `btv-login`) opens B.tv's real login page in an embedded WebView
+(WebKitGTK on Linux; the Fire TV path will use Android System WebView), lets the
+PFS module mint the KS, and reads it back from the page's own network traffic.
+Four things had to line up, proven on 2027-01-01 (KS validated against
+`getPlaybackContext` on TF1 → 8 sources incl. `DASH_HD`):
+
+- **SharedArrayBuffer.** The PFS module is an Emscripten-pthread build and needs
+  the `SharedArrayBuffer` global. WebKitGTK withholds it unless JSC is told to
+  expose it — set `JSC_useSharedArrayBuffer=1` before the engine starts, or the
+  module fails at load with "Erreur PFS-DMS". (Chromium WebViews generally
+  expose `SharedArrayBuffer`; whether Fire TV's Android System WebView does, and
+  under what cross-origin-isolation conditions, is **unverified** — the Fire TV
+  path is not yet built or tested.)
+- **Engine-level capture.** The KS is minted in the PFS worker thread and never
+  reaches main-thread `fetch`/XHR. The helper hooks the engine resource loader
+  (`resource-load-started`, which fires for worker requests) and reads the
+  `x-kaltura-secret` request header — the ~460-char subscriber KS the app
+  attaches to its authenticated `bt-api-int` calls. Keying on that header name
+  avoids the anonymous lineup KS (carried as `Authorization: Bearer`). On
+  Android the intended equivalent is `WebViewClient.shouldInterceptRequest`,
+  but whether it exposes the worker's request headers is **unverified**.
+- **Chrome User-Agent.** WebKitGTK's default UA reads as Safari, and the app's
+  `isSafari()` check then mints a FairPlay/HLS KS; rstv plays Widevine/DASH. A
+  Chrome UA makes it mint a DASH-capable KS.
+- **24 h cache / silent refresh.** The KS is valid ~24 h. The WebView profile
+  (cookies) is persisted under the config dir, so reopening mints a fresh KS
+  with no login — provided the cached KS is not reused. The app handles this on
+  the refresh path: `btv-login --refresh` rejects a captured KS equal to the
+  stored (stale) one and waits for a freshly minted value, and `resolve_stream`
+  reads the KS file fresh each call so the refreshed value is picked up with no
+  operator rebuild. **Not measured yet:** whether the persisted WebView session
+  renews itself once the 24 h are over, i.e. whether a day-old profile re-mints
+  silently or forces a new login + OTP.
+
+> **How this was mapped:** first a Playwright-driven instrumented Chrome
+> captured the authenticated session's traffic during a real login + OTP; then
+> the embedded-WebView route above was proven end to end with WebKitGTK. No
+> credentials or tokens are stored in the repo. Unit tests exercise the auth
+> flow against `wiremock` mocks.
+>
+> **Not circumvention:** the helper reads the app's own authenticated session's
+> header; the PFS module mints the KS legitimately; the Chrome UA only selects
+> the DASH flavour rstv's Widevine player supports.
 
 
 ## EPG feeds

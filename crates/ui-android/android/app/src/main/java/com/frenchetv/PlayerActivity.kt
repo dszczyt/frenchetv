@@ -39,6 +39,8 @@ class PlayerActivity : Activity() {
         }
         val authHeader = intent.getStringExtra("auth_header")
         val licenseUrl = intent.getStringExtra("license_url")
+        val reqHeaders = parseHeaders(intent.getStringExtra("req_headers"))
+        val licenseHeaders = parseHeaders(intent.getStringExtra("license_headers"))
 
         // Full-screen player view
         playerView = PlayerView(this)
@@ -46,9 +48,12 @@ class PlayerActivity : Activity() {
         setContentView(playerView)
 
         val httpDataSourceFactory = DefaultHttpDataSource.Factory().apply {
-            if (authHeader != null) {
-                setDefaultRequestProperties(mapOf("Authorization" to authHeader))
-            }
+            val props = HashMap<String, String>()
+            reqHeaders?.let { props.putAll(it) }
+            // Bouygues carries its headers in `req_headers` (no auth_header); other
+            // operators use a Bearer/Basic Authorization. Apply whichever is set.
+            if (authHeader != null) props["Authorization"] = authHeader
+            if (props.isNotEmpty()) setDefaultRequestProperties(props)
         }
 
         val mediaSourceFactory = DefaultMediaSourceFactory(httpDataSourceFactory)
@@ -56,11 +61,10 @@ class PlayerActivity : Activity() {
         val mediaItemBuilder = MediaItem.Builder().setUri(Uri.parse(streamUrl))
 
         if (licenseUrl != null) {
-            mediaItemBuilder.setDrmConfiguration(
-                MediaItem.DrmConfiguration.Builder(C.WIDEVINE_UUID)
-                    .setLicenseUri(licenseUrl)
-                    .build()
-            )
+            val drm = MediaItem.DrmConfiguration.Builder(C.WIDEVINE_UUID)
+                .setLicenseUri(licenseUrl)
+            licenseHeaders?.let { drm.setLicenseRequestHeaders(it) }
+            mediaItemBuilder.setDrmConfiguration(drm.build())
         }
 
         val exoPlayer = ExoPlayer.Builder(this)
@@ -100,6 +104,19 @@ class PlayerActivity : Activity() {
     }
 
     // ── Helpers ──────────────────────────────────────────────────────────────
+
+    /** Split a `"k\nv\nk\nv"` extra (from the Rust side) into a header map. */
+    private fun parseHeaders(s: String?): Map<String, String>? {
+        if (s.isNullOrEmpty()) return null
+        val parts = s.split("\n")
+        val m = HashMap<String, String>()
+        var i = 0
+        while (i + 1 < parts.size) {
+            m[parts[i]] = parts[i + 1]
+            i += 2
+        }
+        return if (m.isEmpty()) null else m
+    }
 
     private fun keepScreenOn() {
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)

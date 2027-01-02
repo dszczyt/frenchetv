@@ -1,0 +1,14 @@
+[package]
+name = "btv-login"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Bouygues B.tv login helper: runs the operator's own web login in an embedded WebView and captures the subscriber Kaltura session (KS)."
+
+# Desktop-only helper spawned by ui-desktop. It embeds a WebView (WebKitGTK on
+# Linux) so Bouygues' own PFS module mints the KS; nothing here reimplements it.
+[target.'cfg(any(target_os = "linux", target_os = "dragonfly", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd"))'.dependencies]
+wry = "0.52"
+tao = "0.35"
+webkit2gtk = { version = "=2.0.1", features = ["v2_40"] }
+soup3 = "=0.5.0"

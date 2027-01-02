@@ -28,8 +28,12 @@ jobs:
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
-      - name: Install libmpv
-        run: sudo apt-get update && sudo apt-get install -y libmpv-dev
+      - name: Install libmpv + WebKitGTK
+        # WebKitGTK + libsoup3 are for the `btv-login` helper crate, which the
+        # `--workspace` clippy/test below build on Linux (it embeds a WebView
+        # for the Bouygues login). libwebkit2gtk-4.1-dev pulls in
+        # javascriptcoregtk-4.1 and libsoup-3.0-dev.
+        run: sudo apt-get update && sudo apt-get install -y libmpv-dev libwebkit2gtk-4.1-dev
       - name: cargo fmt --check
         run: cargo fmt --all -- --check
       - name: cargo clippy

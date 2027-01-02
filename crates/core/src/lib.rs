@@ -1,4 +1,5 @@
 pub mod channel;
+pub mod companion;
 pub mod config;
 pub mod epg;
 pub mod error;

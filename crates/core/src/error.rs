@@ -18,6 +18,17 @@ pub enum OperatorError {
     UnexpectedResponse { status: u16, body: String },
     #[error("channel list parse error: {0}")]
     ParseChannels(String),
+    /// The operator offers no way to play this stream. The message is shown to
+    /// the user as is.
+    #[error("{0}")]
+    StreamUnavailable(String),
+    /// The subscriber session (e.g. Bouygues KS) is missing, expired or
+    /// rejected — distinct from [`StreamUnavailable`] so the UI can re-run the
+    /// login and retry rather than just showing the message. The string is
+    /// user-facing. NOT returned for "not in your subscription": that stays
+    /// `StreamUnavailable`, so a non-subscribed channel never triggers a login.
+    #[error("{0}")]
+    SessionExpired(String),
 }
 
 #[derive(Debug, Error)]

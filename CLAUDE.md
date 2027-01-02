@@ -19,7 +19,13 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 cargo build -p ui-desktop                  # debug
 cargo build -p ui-desktop --release        # release
 cargo run -p ui-desktop                    # run
+cargo build -p btv-login                   # Bouygues WebView-login helper (Linux; needs libwebkit2gtk-4.1-dev)
 ```
+
+The Bouygues login opens B.tv in an embedded WebView via the `btv-login` helper
+binary, spawned by `ui-desktop` from alongside its own executable. `cargo run -p
+ui-desktop` does not build it — build it too (or `cargo build --workspace`), or
+Bouygues login fails to start.
  
 ### Core crate only
  

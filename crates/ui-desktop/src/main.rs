@@ -2,6 +2,7 @@ use anyhow::Result;
 use tracing_subscriber::EnvFilter;
 
 mod app;
+mod btv_login;
 pub(crate) mod drm;
 mod player;
 mod screens;
